@@ -1,0 +1,23 @@
+name: "inference-backend"
+acli_version: "1.19.0"
+agent_directory: "app"
+region: 'us-east1'
+base_template: "adk_python"
+generated_at: "2026-12-27T18:57:05+00:00"
+language: "python"
+framework: "google-adk"
+create_params:
+  # Keep in sync with Workflow(name=...) in app/agent.py.
+  root_agent_name: "video_detection_workflow"
+  # Keep in sync with App(name=...) in app/agent.py.
+  app_name: "app"
+  deployment_target: "none"
+  session_type: "sqlite"
+  cicd_runner: "skip"
+  is_a2a: true
+  agent_gateway: false
+  agent_guidance_filename: "GEMINI.md"
+  agent_runtime:
+    identity_default: "agent_identity"
+  cloud_run:
+    identity_default: "agent_identity"

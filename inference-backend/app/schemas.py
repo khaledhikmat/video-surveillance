@@ -1,0 +1,194 @@
+"""Typed Pydantic schemas for ADK workflow nodes, REST API, and webhooks."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+class DetectorSpec(BaseModel):
+    """Configuration for a single detector attached to a camera."""
+
+    key: str
+    display_name: str = ""
+    prompt_instructions: str = ""
+    threshold: float = Field(default=0.70, ge=0.0, le=1.0)
+    abort_on_detect: bool = True
+
+
+class CameraInferenceConfig(BaseModel):
+    """Camera configuration returned by configuration-backend."""
+
+    tenant_id: str
+    camera_id: str
+    camera_name: str = ""
+    enabled: bool = True
+    is_paused: bool = False
+    paused_until: str | None = None
+    detectors: list[DetectorSpec] = Field(default_factory=list)
+
+
+class InferenceInput(BaseModel):
+    """Initial input handed into the ADK video_detection_workflow."""
+
+    tenant_id: str
+    camera_id: str
+    appliance_id: str = "manual-upload"
+    clip_path: str
+    clip_filename: str = ""
+    captured_at: str | None = None
+    camera_name: str = ""
+    detectors: list[DetectorSpec] | None = None
+    skip_remote_config: bool = False
+
+
+class ResolvedInferenceContext(BaseModel):
+    """Validated context produced by load_config_node and consumed downstream."""
+
+    tenant_id: str
+    camera_id: str
+    camera_name: str
+    appliance_id: str
+    clip_path: str
+    clip_filename: str
+    captured_at: str
+    detectors: list[DetectorSpec] = Field(default_factory=list)
+    skip_reason: str | None = None
+
+
+class DetectorResult(BaseModel):
+    """Structured output returned by each parallel video detector."""
+
+    detector_key: str
+    detected: bool
+    confidence: float = Field(ge=0.0, le=1.0)
+    timestamp_sec: float | None = Field(default=None, ge=0.0)
+    bounding_box: list[int] | None = Field(
+        default=None,
+        description="Optional normalized [ymin, xmin, ymax, xmax] coordinates on a 0-1000 scale.",
+    )
+    summary: str = ""
+
+
+class ParallelDetectionOutput(BaseModel):
+    """Output emitted by ParallelEarlyAbortDetectorNode."""
+
+    triggered: bool
+    aborted_early: bool = False
+    winning_detection: DetectorResult | None = None
+    all_results: list[DetectorResult] = Field(default_factory=list)
+    cancelled_detectors: list[str] = Field(default_factory=list)
+    # Carried context for downstream nodes
+    tenant_id: str = ""
+    camera_id: str = ""
+    camera_name: str = ""
+    appliance_id: str = ""
+    clip_path: str = ""
+    clip_filename: str = ""
+    captured_at: str = ""
+
+
+class EvidenceCaptureOutput(BaseModel):
+    """Output emitted by extract_frame_node after frame extraction & registration."""
+
+    detection_id: str
+    interrupt_id: str
+    adk_session_id: str
+    adk_invocation_id: str
+    tenant_id: str
+    camera_id: str
+    camera_name: str
+    appliance_id: str
+    frame_path: str
+    frame_url: str
+    clip_url: str
+    captured_at: str
+    aborted_early: bool = False
+    cancelled_detectors: list[str] = Field(default_factory=list)
+    detection: DetectorResult
+
+
+class HumanReviewDecision(BaseModel):
+    """Human-in-the-loop review decision provided to resume the paused workflow."""
+
+    approved: bool
+    reviewer: str
+    notes: str = ""
+
+
+class ReviewedDetectionOutput(BaseModel):
+    """Output emitted by human_review_node on resume."""
+
+    evidence: EvidenceCaptureOutput
+    decision: HumanReviewDecision
+    reviewed_at: str
+
+
+class WebhookDeliveryRecord(BaseModel):
+    """Result of dispatching a confirmed detection to one tenant webhook."""
+
+    webhook_id: str
+    webhook_name: str = ""
+    url: str
+    status: Literal["success", "failed"]
+    http_status: int | None = None
+    attempts: int = 1
+    response_snippet: str = ""
+
+
+class WebhookDispatchSummary(BaseModel):
+    """Terminal output emitted after human review completes (confirmed or dismissed)."""
+
+    detection_id: str
+    status: Literal["confirmed", "dismissed"]
+    reviewer: str = ""
+    reviewed_at: str = ""
+    deliveries: list[WebhookDeliveryRecord] = Field(default_factory=list)
+
+
+class ClearOrSkippedOutput(BaseModel):
+    """Terminal output emitted when a clip is skipped or has no detections."""
+
+    status: Literal["clear", "skipped"]
+    reason: str = ""
+    tenant_id: str = ""
+    camera_id: str = ""
+    aborted_early: bool = False
+    all_results: list[DetectorResult] = Field(default_factory=list)
+
+
+class InferResponse(BaseModel):
+    """REST response contract for POST /api/v1/infer."""
+
+    status: Literal["clear", "skipped", "pending_review"]
+    detection_id: str | None = None
+    detector_key: str | None = None
+    confidence: float | None = None
+    aborted_early: bool = False
+    frame_url: str | None = None
+    clip_url: str | None = None
+    summary: str | None = None
+    adk_session_id: str | None = None
+    adk_invocation_id: str | None = None
+    interrupt_id: str | None = None
+    reason: str | None = None
+
+
+class ReviewDecisionRequest(BaseModel):
+    """REST request contract for POST /api/v1/reviews/{detection_id}/decision."""
+
+    approved: bool
+    reviewer: str
+    notes: str = ""
+    adk_session_id: str
+    adk_invocation_id: str | None = None
+    interrupt_id: str
+
+
+class ReviewDecisionResponse(BaseModel):
+    """REST response contract for POST /api/v1/reviews/{detection_id}/decision."""
+
+    detection_id: str
+    status: Literal["confirmed", "dismissed"]
+    deliveries: list[dict[str, Any]] = Field(default_factory=list)

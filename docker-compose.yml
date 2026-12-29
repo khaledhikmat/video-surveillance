@@ -1,0 +1,128 @@
+services:
+  configuration-backend:
+    build:
+      context: ./configuration-backend
+    ports:
+      - "8001:8001"
+    environment:
+      DATABASE_URL: sqlite:////data/config.db
+      INTERNAL_SERVICE_API_KEY: ${INTERNAL_SERVICE_API_KEY:-dev-internal-key}
+      INFERENCE_BACKEND_URL: http://inference-backend:8000
+      SEED_DEMO_DATA: "true"
+      APPLIANCE_TIMEOUT_SEC: "30"
+    volumes:
+      - config_data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  inference-backend:
+    build:
+      context: ./inference-backend
+    ports:
+      - "8000:8000"
+    environment:
+      PORT: "8000"
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      DETECTOR_MODEL: ${DETECTOR_MODEL:-gemini-helium}
+      MOCK_INFERENCE: ${MOCK_INFERENCE:-false}
+      INTERNAL_SERVICE_API_KEY: ${INTERNAL_SERVICE_API_KEY:-dev-internal-key}
+      CONFIG_BACKEND_URL: http://configuration-backend:8001
+      PUBLIC_BASE_URL: http://localhost:8000
+      EVIDENCE_DIR: /data/evidence
+      SESSION_SERVICE_URI: sqlite+aiosqlite:////data/adk_sessions.db
+      OTEL_TO_CLOUD: "false"
+    volumes:
+      - inference_data:/data
+    depends_on:
+      configuration-backend:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_KEY: ${INTERNAL_SERVICE_API_KEY:-dev-internal-key}
+    ports:
+      - "5173:80"
+    depends_on:
+      - configuration-backend
+      - inference-backend
+
+  mock-webhook:
+    build:
+      context: ./mock-webhook
+    ports:
+      - "8090:8090"
+    environment:
+      PORT: "8090"
+
+  # Optional RTSP broker + simulated moving camera for local E2E testing
+  mediamtx:
+    image: bluenviron/mediamtx:latest
+    ports:
+      - "8554:8554"
+
+  sim-camera:
+    build:
+      context: ./appliance
+    entrypoint: ["/usr/local/bin/sim-camera"]
+    command:
+      - "-mode=moving"
+      - "-rtsp-url=rtsp://mediamtx:8554/lobby-cam-1"
+      - "-write-discovery-file=/shared/discovery.json"
+      - "-camera-name=Simulated Lobby Cam"
+      - "-location=Main Entrance"
+    volumes:
+      - shared_discovery:/shared
+    depends_on:
+      - mediamtx
+
+  appliance-manager:
+    build:
+      context: ./appliance
+    environment:
+      TENANT_ID: tenant-acme
+      APPLIANCE_ID: app-manager-1
+      APPLIANCE_NAME: On-Prem Manager Pod
+      APPLIANCE_ROLE: manager
+      CONFIG_BACKEND_URL: http://configuration-backend:8001
+      INFERENCE_BACKEND_URL: http://inference-backend:8000
+      API_KEY: acme-dev-api-key
+      RECONCILE_INTERVAL: 10s
+      HEARTBEAT_INTERVAL: 10s
+      DISCOVERY_FILE: /shared/discovery.json
+    volumes:
+      - shared_discovery:/shared
+    depends_on:
+      configuration-backend:
+        condition: service_healthy
+
+  appliance-worker-1:
+    build:
+      context: ./appliance
+    environment:
+      TENANT_ID: tenant-acme
+      APPLIANCE_ID: app-worker-1
+      APPLIANCE_NAME: On-Prem Worker Pod 1
+      APPLIANCE_ROLE: worker
+      MAX_CAMERAS: "40"
+      CONFIG_BACKEND_URL: http://configuration-backend:8001
+      INFERENCE_BACKEND_URL: http://inference-backend:8000
+      API_KEY: acme-dev-api-key
+      POLL_INTERVAL: 5s
+      HEARTBEAT_INTERVAL: 10s
+      SEGMENT_DURATION: 5s
+      STALL_TIMEOUT: 15s
+    depends_on:
+      configuration-backend:
+        condition: service_healthy
+      inference-backend:
+        condition: service_started
+
+volumes:
+  config_data:
+  inference_data:
+  shared_discovery:

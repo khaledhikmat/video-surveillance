@@ -1,0 +1,10 @@
+General:
+- [ ] Should we maintain Microservice architecture or create a shared library to access the database for example?
+
+Inference Layer:
+- [ ] Needs a service to access the Configuration backend instead of issuing HTTP requests on the fly.
+- [ ] Why we did not use the `set_detector_callable` to set the mockup detector? 
+- [ ] Why not use the ADK parallel task instead of conjuring our own? Is it because the of the `Strict first-hit early abort`. Should we support a no-abort mode? How does that impact the code? 
+- [ ] Capacity impact:
+    - How long is each video expected to take in order to upload from the appliance to the inference backend?
+    - How many inference backend instances we need to serve 40 cameras?

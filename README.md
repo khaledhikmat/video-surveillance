@@ -53,21 +53,76 @@ Set `DESCRIPTION_MODEL` to use a different model for triage briefs (e.g., `gemin
 
 ### 3. Async `202 Accepted` Queue & Cloud Bucket (`gs://`) Upload Patterns
 
-Two independent levers control how clips travel from edge appliances into Gemini:
+Two independent levers control how clips travel from edge appliances into Gemini: **execution mode** (`sync` vs. `async` + queue backend) and **upload transport** (`http` vs. `gcs_signed_url`).
 
-#### A. Sync (`200 OK`) vs. Fire-and-Forget Async (`202 Accepted`)
-- **`INFER_DEFAULT_MODE=sync`** *(default)*: `POST /api/v1/infer` and `POST /api/v1/infer/uri` wait for Gemini + frame capture and return `200 OK` with the final result. Best for the UI **Test Clip Inference** modal.
-- **`INFER_DEFAULT_MODE=async`** (or per-request `?mode=async` / form `mode=async`, used by Go appliances via `INFER_ASYNC=true`): immediately enqueues the clip and returns **`202 Accepted`** (`{status: "accepted", job_id, status_url}`). Poll **`GET /api/v1/infer/jobs/{job_id}`** for completion, or wait for the live SSE alert if a threat triggers.
-- **Queue backends (`INFER_QUEUE_BACKEND`)**:
-  - **`cloud_tasks`** *(default on GCP via `deploy/gcp/env.sh`)*: Managed **push** queue (`CLOUD_TASKS_QUEUE`). Cloud Tasks durably buffers clips, enforces rate/concurrency limits (`20/sec`, `16` concurrent), retries failures (`5s`–`60s` backoff), and HTTP POSTs each task to `POST /api/v1/infer/worker` across auto-scaled Cloud Run instances (no pull/listener daemon required; scales to zero when idle).
-  - **`memory`** *(default locally in Docker Compose)*: Bounded in-process `asyncio.Queue` (`INFER_WORKERS=4`, `INFER_QUEUE_MAX_SIZE=128`; returns `429 Too Many Requests` + `Retry-After: 5` on overflow). Intended for local dev and offline tests.
+#### A. How Queue Management Works (3 Execution Paths)
 
-#### B. Upload Pattern (`UPLOAD_MODE` on Go Appliance) & Vertex AI `Part.from_uri("gs://...")`
+Every clip entering `POST /api/v1/infer` or `POST /api/v1/infer/uri` takes one of three paths depending on `mode` (`INFER_DEFAULT_MODE` or per-request `mode=sync|async`) and `INFER_QUEUE_BACKEND`:
 
-| Appliance `UPLOAD_MODE` | Flow | Media Input to Gemini | Best For |
-|---|---|---|---|
-| **`http`** *(default locally)* | Appliance `POST /api/v1/infer` (multipart MP4) → `inference-backend` | Inline `Part.from_bytes` (or stages to GCS when Vertex AI + `INGEST_BUCKET` is enabled) | Local Docker Compose / quick dev |
-| **`gcs_signed_url`** *(default in `docker-compose.onprem.yml`)* | 1. Appliance calls `POST /api/v1/uploads/sign` (keyless V4 GCS signed URL)<br>2. Appliance streams `HTTP PUT` directly to GCS (bypassing Cloud Run ingress)<br>3. Appliance calls `POST /api/v1/infer/uri` with `gs://...` *(or attach GCS Eventarc → `POST /api/v1/infer/gcs-event`)* | **Vertex AI (`GOOGLE_GENAI_USE_VERTEXAI=true`)**: native **`Part.from_uri("gs://...", mime_type="video/mp4")`** — zero clip bytes downloaded on `clear` clips!<br>**AI Studio (`GEMINI_API_KEY`)**: downloads once from GCS automatically and falls back to `Part.from_bytes` | Production Cloud Run + 40-camera appliances |
+1. **Path 1 — `mode=sync` (No queue used at all)**:
+   ```text
+   Caller ──► POST /api/v1/infer (mode=sync) ──► runs ADK workflow inline ──► 200 OK (final result)
+   ```
+   Bypasses `InferenceJobQueue` completely. Default for the React UI **Test Clip Inference** modal.
+
+2. **Path 2 — `mode=async` + `INFER_QUEUE_BACKEND=cloud_tasks` (GCP Production Default)**:
+   ```text
+   Instance A (Producer):
+     Appliance ──► POST /api/v1/infer/uri (mode=async)
+                       ├──► calls Cloud Tasks API (create_task) — zero local asyncio.Queue used
+                       └──► returns 202 Accepted ({status: "accepted", job_id, status_url})
+
+   Google Cloud Tasks (Managed Push Queue: video-surveillance-infer-queue):
+     - Persists {job_id, workflow_input (with gs:// URI)} durably
+     - Enforces rate (20/sec), concurrency (16), and retries (5x, 5s–60s backoff)
+     - Pushes HTTP POST to https://<inference-url>/api/v1/infer/worker (X-API-Key)
+
+   Instance A / B / C / D (Auto-Scaled Cloud Run Consumers):
+     Cloud Tasks ──► POST /api/v1/infer/worker ──► runs ADK workflow ──► 200 OK (or 5xx -> retry)
+   ```
+   - **No background listener/poller daemon is created** (`lifespan` skips starting in-memory workers under `cloud_tasks`). Cloud Tasks pushes directly to Cloud Run, allowing true horizontal fan-out across instances and scale-to-zero when idle.
+   - If an HTTP multipart clip arrives in `cloud_tasks` mode, `inference-backend` stages it to `INGEST_BUCKET` (`gs://...`) before enqueuing so any Cloud Run instance receiving the task can read it.
+
+3. **Path 3 — `mode=async` + `INFER_QUEUE_BACKEND=memory` (Local Docker Compose & Offline Tests)**:
+   ```text
+   Same Python Process:
+     Caller ──► POST /api/v1/infer (mode=async) ──► puts item on bounded asyncio.Queue (max 128; 429 if full) ──► 202 Accepted
+     4 background _worker_loop tasks ──► pull from asyncio.Queue ──► run ADK workflow ──► update GET /api/v1/infer/jobs/{job_id}
+   ```
+
+#### B. `POST /api/v1/infer` vs. `POST /api/v1/infer/uri` & Vertex AI `Part.from_uri("gs://...")`
+
+Both endpoints run the exact same ADK workflow and support both `sync` (`200 OK`) and `async` (`202 Accepted`)—the only difference is how the video clip is delivered:
+
+| | `POST /api/v1/infer` (`UPLOAD_MODE=http`) | `POST /api/v1/infer/uri` (`UPLOAD_MODE=gcs_signed_url`) |
+|---|---|---|
+| **Request format** | `multipart/form-data` with the raw `.mp4` binary + form fields (`tenant_id`, `camera_id`, `appliance_id`, `mode`) | Lightweight JSON body (`{tenant_id, camera_id, appliance_id, gcs_uri: "gs://...", mode}`) — no video bytes sent through Cloud Run ingress |
+| **Upload flow** | Streamed directly to `inference-backend` HTTP ingress (subject to Cloud Run's 32 MB limit) | 1. `POST /api/v1/uploads/sign` mints a short-lived keyless V4 GCS signed `PUT` URL<br>2. Appliance streams `HTTP PUT` directly to GCS<br>3. Appliance calls `POST /api/v1/infer/uri` |
+| **How Gemini reads the clip** | Inline `Part.from_bytes` *(or auto-staged to `INGEST_BUCKET` under Vertex AI / Cloud Tasks)* | **Vertex AI (`GOOGLE_GENAI_USE_VERTEXAI=true`)**: native **`Part.from_uri("gs://...", mime_type="video/mp4")`** — zero clip bytes downloaded on `clear` clips (lazy download only if a threat triggers for `ffmpeg` frame capture)<br>**AI Studio (`GEMINI_API_KEY`)**: downloads once from `gs://...` automatically and uses `Part.from_bytes` |
+| **Primary caller** | React UI **Test Clip Modal** & local Docker Compose appliances | On-prem Go appliances (`docker-compose.onprem.yml`) targeting Cloud Run |
+
+#### C. Optional Event-Driven GCS Trigger (`POST /api/v1/infer/gcs-event`)
+
+Not wired by default in GCP (appliances currently call `/api/v1/infer/uri` explicitly), but ready if you want GCS Eventarc or Pub/Sub bucket notifications to trigger inference automatically without Step 3 from the appliance. *(Use **either** `/api/v1/infer/uri` **or** a GCS Eventarc trigger on `ingest/`—not both simultaneously, or each clip would be analyzed twice.)*
+
+- **Accepted request bodies**:
+  - Direct GCS Eventarc (`google.cloud.storage.object.v1.finalized`) JSON:
+    ```json
+    {
+      "bucket": "adk-agents-518720-video-evidence",
+      "name": "ingest/tenant-acme/cam-lobby-1/seg_00042_a1b2c3d4e5f6.mp4",
+      "timeCreated": "2026-12-31T20:10:00.000Z"
+    }
+    ```
+  - Or a GCS → Pub/Sub push envelope (`{"message": {"data": "<base64-encoded JSON above>"}}`).
+- **How it identifies tenant, camera, and prevents infinite loops**:
+  It parses the structured object path minted by `/api/v1/uploads/sign`:
+  ```text
+  gs://<bucket>/<INGEST_GCS_PREFIX>/<tenant_id>/<camera_id>/<clip_filename>
+                └──── "ingest" ────┘ └────────┘ └─────────┘ └─────────────┘
+  ```
+  - Any object **not** under `INGEST_GCS_PREFIX` (`ingest/`), such as `evidence/det-123.jpg` or `evidence/clip.mp4`, is immediately ignored with `200 OK` (`status: "skipped"`) so Eventarc/PubSub acknowledges it without looping.
+  - Objects under `ingest/{tenant_id}/{camera_id}/{filename}` are dispatched asynchronously (`202 Accepted`), and `load_config_node` still verifies `camera_id` belongs to `tenant_id` in `configuration-backend` before running detectors.
 
 ### 4. Complete Inference Environment Reference
 

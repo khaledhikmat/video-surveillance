@@ -139,6 +139,9 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "model": settings.detector_model,
+        "description_model": settings.description_model,
+        "description_mode": settings.description_mode,
+        "detection_execution_mode": settings.detection_execution_mode,
         "mock_mode": settings.mock_inference,
     }
 
@@ -266,6 +269,8 @@ async def infer_clip(
             detector_key=pending_evidence.detection.detector_key,
             confidence=pending_evidence.detection.confidence,
             aborted_early=pending_evidence.aborted_early,
+            execution_mode=pending_evidence.execution_mode,
+            matched_detections=pending_evidence.matched_detections or [pending_evidence.detection],
             frame_url=pending_evidence.frame_url,
             clip_url=pending_evidence.clip_url,
             summary=pending_evidence.detection.summary,

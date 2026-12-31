@@ -52,4 +52,5 @@ export SECRET_DB_PASSWORD="${SECRET_DB_PASSWORD:-vs-db-password}"
 export DETECTOR_MODEL="${DETECTOR_MODEL:-gemini-helium}"
 export DESCRIPTION_MODE="${DESCRIPTION_MODE:-frame_only}" # frame_only | frame_and_clip | disabled
 export DESCRIPTION_MODEL="${DESCRIPTION_MODEL:-}"
+export DETECTION_EXECUTION_MODE="${DETECTION_EXECUTION_MODE:-respect_detector}" # respect_detector | no_abort | abort_on_first
 export MOCK_INFERENCE="${MOCK_INFERENCE:-false}"

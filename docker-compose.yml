@@ -30,6 +30,7 @@ services:
       DETECTOR_MODEL: ${DETECTOR_MODEL:-gemini-helium}
       DESCRIPTION_MODE: ${DESCRIPTION_MODE:-frame_only}
       DESCRIPTION_MODEL: ${DESCRIPTION_MODEL:-}
+      DETECTION_EXECUTION_MODE: ${DETECTION_EXECUTION_MODE:-respect_detector}
       MOCK_INFERENCE: ${MOCK_INFERENCE:-false}
       INTERNAL_SERVICE_API_KEY: ${INTERNAL_SERVICE_API_KEY:-dev-internal-key}
       CONFIG_BACKEND_URL: http://configuration-backend:8001

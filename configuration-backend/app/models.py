@@ -226,6 +226,9 @@ class DetectionEvent(Base):
     confidence: Mapped[float] = mapped_column(Float, nullable=False)
     timestamp_sec: Mapped[float | None] = mapped_column(Float, nullable=True)
     bounding_box_json: Mapped[Any] = mapped_column(JSON, nullable=True)
+    matched_detections_json: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        JSON, nullable=True, default=None
+    )
     summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     frame_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)

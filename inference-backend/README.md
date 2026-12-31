@@ -4,7 +4,10 @@ Cloud-ready video threat-detection inference service built on **Google ADK 2.17+
 
 ## Key Features
 
-- **Parallel Multimodal Detection with Strict First-Hit Early Abort**: Evaluates all detectors attached to a camera concurrently against 5-second MP4 clips; the instant any detector confirms a threat (`detected=True` and `confidence >= threshold`), all remaining in-flight detector tasks are cancelled immediately.
+- **Configurable Parallel Detection & No-Abort Mode (`DETECTION_EXECUTION_MODE`)**: Evaluates all detectors attached to a camera concurrently against 5-second MP4 clips:
+  - `respect_detector` (default): honors each detector's `abort_on_detect` toggle configured in the Detectors UI.
+  - `no_abort`: runs all attached detectors to completion, picks the highest-confidence threat as primary, and records all co-detected threats (`matched_detections`) for unified human review and multi-detector webhook matching.
+  - `abort_on_first`: strictly cancels all remaining in-flight detector tasks on the first confirmed positive hit.
 - **Evidence Frame Extraction**: Uses `ffmpeg` to extract a JPEG frame at the detected `timestamp_sec` and serves evidence frames/clips at `GET /api/v1/evidence/{filename}`.
 - **Configurable Post-Extraction Scene Description (`describe_detection_node`)**: Runs after frame extraction and before human review to generate a detailed SOC triage description. Controlled via `DESCRIPTION_MODE` (`frame_only` | `frame_and_clip` | `disabled`) and optional `DESCRIPTION_MODEL` (defaults to `DETECTOR_MODEL`), failing open to the detector's original summary on error.
 - **Durable Resumable Human-in-the-Loop (`RequestInput`)**: Pauses the ADK `Workflow` in SQLite (`SqliteSessionService`) awaiting human confirmation, surviving server restarts.

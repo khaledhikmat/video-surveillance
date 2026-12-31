@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 DescriptionMode = Literal["frame_only", "frame_and_clip", "disabled"]
+DetectionExecutionMode = Literal["respect_detector", "no_abort", "abort_on_first"]
 
 _DESCRIPTION_MODE_ALIASES: dict[str, DescriptionMode] = {
     "frame_only": "frame_only",
@@ -26,6 +27,24 @@ _DESCRIPTION_MODE_ALIASES: dict[str, DescriptionMode] = {
     "off": "disabled",
     "none": "disabled",
     "false": "disabled",
+}
+
+_DETECTION_EXECUTION_MODE_ALIASES: dict[str, DetectionExecutionMode] = {
+    "respect_detector": "respect_detector",
+    "per_detector": "respect_detector",
+    "detector": "respect_detector",
+    "auto": "respect_detector",
+    "no_abort": "no_abort",
+    "collect_all": "no_abort",
+    "parallel_all": "no_abort",
+    "all": "no_abort",
+    "off": "no_abort",
+    "false": "no_abort",
+    "abort_on_first": "abort_on_first",
+    "strict": "abort_on_first",
+    "first_hit": "abort_on_first",
+    "abort": "abort_on_first",
+    "true": "abort_on_first",
 }
 
 
@@ -53,11 +72,31 @@ def parse_description_mode(
     return default
 
 
+def parse_detection_execution_mode(
+    value: str | None,
+    default: DetectionExecutionMode = "respect_detector",
+) -> DetectionExecutionMode:
+    """Normalizes DETECTION_EXECUTION_MODE into 'respect_detector', 'no_abort', or 'abort_on_first'."""
+    if value is None or not value.strip():
+        return default
+    normalized = value.strip().lower()
+    if normalized in _DETECTION_EXECUTION_MODE_ALIASES:
+        return _DETECTION_EXECUTION_MODE_ALIASES[normalized]
+    logger.warning(
+        "Unknown DETECTION_EXECUTION_MODE=%r; falling back to %r "
+        "(valid: respect_detector, no_abort, abort_on_first)",
+        value,
+        default,
+    )
+    return default
+
+
 @dataclass(frozen=True)
 class Settings:
     detector_model: str
     description_model: str
     description_mode: DescriptionMode
+    detection_execution_mode: DetectionExecutionMode
     gemini_api_key: str | None
     use_vertex_ai: bool
     gcp_project: str | None
@@ -89,6 +128,10 @@ def get_settings() -> Settings:
         detector_model=detector_model,
         description_model=description_model,
         description_mode=parse_description_mode(os.getenv("DESCRIPTION_MODE"), default="frame_only"),
+        detection_execution_mode=parse_detection_execution_mode(
+            os.getenv("DETECTION_EXECUTION_MODE"),
+            default="respect_detector",
+        ),
         gemini_api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"),
         use_vertex_ai=_parse_bool(os.getenv("GOOGLE_GENAI_USE_VERTEXAI"), default=False),
         gcp_project=os.getenv("GOOGLE_CLOUD_PROJECT"),

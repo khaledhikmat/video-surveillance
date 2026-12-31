@@ -296,3 +296,45 @@ def test_startup_adds_missing_description_column_to_legacy_db(tmp_path) -> None:
     with TestClient(app):
         cols = {c["name"] for c in inspect(app.state.engine).get_columns("detection_events")}
         assert "description" in cols
+        assert "matched_detections_json" in cols
+
+
+def test_co_detected_multi_detector_persistence_and_notification(
+    client: TestClient,
+    internal_headers: dict[str, str],
+    acme_headers: dict[str, str],
+) -> None:
+    cam = client.post(
+        "/api/v1/tenants/tenant-acme/cameras",
+        headers=acme_headers,
+        json={"name": "South Plaza", "rtsp_url": "rtsp://plaza/south"},
+    ).json()
+
+    matched = [
+        {"detector_key": "crowd", "detected": True, "confidence": 0.89, "timestamp_sec": 1.0, "summary": "Dense crowd."},
+        {"detector_key": "fire", "detected": True, "confidence": 0.82, "timestamp_sec": 2.4, "summary": "Smoke plume."},
+    ]
+    res = client.post(
+        "/api/v1/detections",
+        headers=internal_headers,
+        json={
+            "id": "det-multi-1",
+            "tenant_id": "tenant-acme",
+            "camera_id": cam["id"],
+            "detector_key": "crowd",
+            "confidence": 0.89,
+            "matched_detections_json": matched,
+            "summary": "Dense crowd.",
+        },
+    )
+    assert res.status_code == 201
+    body = res.json()
+    assert len(body["matched_detections_json"]) == 2
+    assert [m["detector_key"] for m in body["matched_detections_json"]] == ["crowd", "fire"]
+
+    # Secondary co-detected "fire" escalates notification severity to critical and appears in title
+    notifs = client.get("/api/v1/tenants/tenant-acme/notifications", headers=acme_headers).json()
+    det_notif = next(n for n in notifs if n["resource_id"] == "det-multi-1")
+    assert det_notif["severity"] == "critical"
+    assert "+fire" in det_notif["title"]
+    assert "Co-detected: fire" in det_notif["message"]

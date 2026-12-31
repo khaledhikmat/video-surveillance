@@ -141,6 +141,15 @@ export interface WebhookDelivery {
 
 export type DetectionStatus = 'pending_review' | 'confirmed' | 'dismissed';
 
+export interface MatchedDetection {
+  detector_key: string;
+  detected?: boolean;
+  confidence: number;
+  timestamp_sec?: number | null;
+  bounding_box?: number[] | null;
+  summary?: string;
+}
+
 export interface DetectionEvent {
   id: string;
   tenant_id: string;
@@ -153,6 +162,7 @@ export interface DetectionEvent {
   timestamp_sec: number | null;
   bounding_box?: number[] | null;
   bounding_box_json?: number[] | string | null;
+  matched_detections_json?: MatchedDetection[] | null;
   summary: string | null;
   description?: string | null;
   frame_url: string | null;
@@ -174,6 +184,8 @@ export interface InferResponse {
   detector_key?: string | null;
   confidence?: number | null;
   aborted_early?: boolean;
+  execution_mode?: string | null;
+  matched_detections?: MatchedDetection[];
   frame_url?: string | null;
   clip_url?: string | null;
   summary?: string | null;

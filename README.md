@@ -7,10 +7,83 @@ Multi-tenant IP camera (RTSP) video surveillance and threat-detection platform b
 | Subsystem | Directory | Tech Stack | Default Port | Responsibility |
 |---|---|---|---|---|
 | **Config Backend** | [configuration-backend](configuration-backend/) | Python FastAPI, SQLAlchemy 2, SQLite / Cloud SQL Postgres | `8011` (Compose) / `8001` (native) | Multi-tenant control plane: tenants, appliances, cameras, extensible detectors, timed camera pause, failover/auto-pairing, UI+email notifications, SSE feed, audit trail |
-| **Inference Backend** | [inference-backend](inference-backend/) | Python Google ADK 2.17+ `Workflow`, Gemini (`gemini-helium`) | `8000` | Parallel clip detection with strict first-hit early abort, `ffmpeg` frame capture, durable SQLite / Cloud SQL Human-in-the-Loop (`RequestInput`), GCS evidence storage, HMAC-SHA256 webhook dispatch, A2A + ADK Web UI |
+| **Inference Backend** | [inference-backend](inference-backend/) | Python Google ADK 2.17+ `Workflow`, Gemini (`gemini-helium`) | `8000` | Configurable parallel clip detection (early-abort or collect-all), `ffmpeg` frame capture, multimodal scene description, durable SQLite / Cloud SQL Human-in-the-Loop (`RequestInput`), GCS evidence storage, HMAC-SHA256 webhook dispatch, A2A + ADK Web UI |
 | **Edge Appliance** | [appliance](appliance/) | Go (pure stdlib) + `ffmpeg` | N/A | On-prem pod (`worker` / `manager` / `hybrid`) handling 40+ RTSP cameras: 5s MP4 recording, stagnant-camera motion filter + keepalive sampling, failure watchdog, orphan auto-pairing, plus `sim-camera` simulator |
 | **SOC Admin UI** | [frontend](frontend/) | React 19, TypeScript, Vite, Tailwind CSS | `5173` | Central admin console: tenant switcher, live review queue (evidence frame + bbox + 5s clip player), test-clip uploader, camera/detector/pause controls, fleet reconciliation, webhooks, live SSE notifications |
 | **Mock Webhook** | [mock-webhook](mock-webhook/) | Python stdlib HTTP | `8090` | Local/cloud downstream webhook receiver verifying HMAC signatures and logging deliveries (`GET /deliveries`) |
+
+## Inference Configuration Guide
+
+Every 5-second MP4 clip entering `inference-backend` runs through this ADK `Workflow`:
+
+```text
+load_config ──► parallel_detect ──► extract_frame ──► describe_detection ──► register_review ──► human_review (HITL pause) ──► dispatch_webhooks / record_dismissal
+   (skip?)        (clear?)
+```
+
+You can inspect the live active settings of any running instance at **`GET /api/v1/health`** (`model`, `description_model`, `description_mode`, `detection_execution_mode`, `mock_mode`).
+
+### 1. Parallel Detection & Abort Behavior (`DETECTION_EXECUTION_MODE`)
+
+Controls what `parallel_detect_node` does when a camera has multiple detectors attached (e.g., `firearm`, `fire`, `crowd`) and one of them triggers:
+
+| `DETECTION_EXECUTION_MODE` | Aliases | Behavior | Best For |
+|---|---|---|---|
+| **`respect_detector`** *(default)* | `per_detector`, `detector`, `auto` | Honors each detector's **Early-Abort ON / OFF** toggle in the **Detectors** UI (`abort_on_detect`). Turning Early-Abort OFF on e.g. `crowd` lets `firearm`/`fire` finish; keeping it ON for `firearm` cancels remaining detectors immediately. | Mixed priority fleets where you want UI-level control per detector without redeploying |
+| **`no_abort`** | `collect_all`, `parallel_all`, `all`, `off`, `false` | **Never cancels** sibling detectors. All attached detectors finish; every positive hit is collected into `matched_detections` (sorted by highest confidence). | Full situational awareness when multiple threats can co-occur in the same 5s clip |
+| **`abort_on_first`** | `strict`, `first_hit`, `abort`, `true` | **Always cancels** remaining in-flight detectors the instant any detector hits above threshold (ignores per-detector flags). | Lowest latency and lowest Gemini token cost |
+
+**How multi-detector hits work (Option A — Unified Review)**:
+When multiple detectors fire on the same clip (`no_abort` or `respect_detector` with `abort_on_detect=false`), the system still creates **one** unified `DetectionEvent` and **one** human review:
+- The **highest-confidence** hit becomes the primary `detector_key` (used to extract the evidence JPEG frame and headline badge).
+- All co-detected hits are preserved in `matched_detections_json`, fed into `describe_detection_node`, shown as `+detector` badges + an **All Matched Detectors** breakdown in the Review UI, and escalate notification severity to `critical` if *any* hit is `firearm` or `fire`.
+- On human confirmation, **every** tenant webhook subscribed to *any* matched detector key fires once (deduplicated), with `matched_detectors` and `matched_detections` included in the HMAC-signed payload.
+
+### 2. Post-Extraction Scene Description (`DESCRIPTION_MODE` & `DESCRIPTION_MODEL`)
+
+After `extract_frame_node` captures the evidence JPEG, `describe_detection_node` generates an operator-facing SOC triage brief (always failing open to the detector's initial summary if the call errors):
+
+| `DESCRIPTION_MODE` | Aliases | What Gemini Sees | Trade-off |
+|---|---|---|---|
+| **`frame_only`** *(default)* | `frame`, `jpeg`, `image` | Extracted JPEG frame + detector context | Fast, low token cost; describes the exact frame the reviewer sees |
+| **`frame_and_clip`** | `both`, `frame+clip`, `clip` | Extracted JPEG frame **and** full 5s MP4 clip | Richer motion/intent narrative across the 5 seconds; higher token cost & latency |
+| **`disabled`** | `off`, `none`, `false` | Skips extra Gemini call entirely | Zero added latency/cost; uses the initial detector summary |
+
+Set `DESCRIPTION_MODEL` to use a different model for triage briefs (e.g., `gemini-4-neon` for richer narratives while keeping `DETECTOR_MODEL=gemini-helium` for fast clip screening). Leave unset to reuse `DETECTOR_MODEL`.
+
+### 3. Complete Inference Environment Reference
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DETECTOR_MODEL` | `gemini-helium` | Gemini model used for parallel video threat detection |
+| `DETECTION_EXECUTION_MODE` | `respect_detector` | `respect_detector` \| `no_abort` \| `abort_on_first` |
+| `DESCRIPTION_MODE` | `frame_only` | `frame_only` \| `frame_and_clip` \| `disabled` |
+| `DESCRIPTION_MODEL` | *(same as `DETECTOR_MODEL`)* | Optional separate Gemini model for `describe_detection_node` |
+| `MOCK_INFERENCE` | `false` | `true` enables deterministic offline mock detection (no Gemini API calls; triggers on filename tokens like `firearm`, `fire`, `crowd`) |
+| `MOCK_TRIGGER_DETECTOR` | *(unset)* | In `MOCK_INFERENCE=true` mode, force a specific detector key (or `any`) to trigger on every clip |
+| `EVIDENCE_DIR` | `./data/evidence` | Local disk directory for uploaded clips and extracted JPEG frames |
+| `EVIDENCE_BUCKET` | *(unset)* | GCS bucket for durable evidence persistence on Cloud Run (falls back to `EVIDENCE_DIR` locally) |
+| `SESSION_SERVICE_URI` | `sqlite+aiosqlite:///./data/adk_sessions.db` | ADK session store locally; overridden automatically by `CLOUDSQL_INSTANCE_CONNECTION_NAME` on Cloud Run |
+| `WEBHOOK_MAX_RETRIES` | `3` | Retry attempts (exponential backoff) for confirmed webhook deliveries |
+| `OTEL_TO_CLOUD` | `false` | `true` exports ADK workflow & Gemini OpenTelemetry spans to Google Cloud Trace |
+
+### 4. Common Configuration Recipes
+
+```bash
+# Local Docker Compose: collect all threats + rich frame+clip triage descriptions
+DETECTION_EXECUTION_MODE=no_abort DESCRIPTION_MODE=frame_and_clip docker compose up --build
+
+# Local Docker Compose: lowest latency / lowest cost (strict abort + no extra description call)
+DETECTION_EXECUTION_MODE=abort_on_first DESCRIPTION_MODE=disabled docker compose up --build
+
+# Cloud Run: change inference options live in ~5s (no rebuild required!)
+gcloud run services update video-surveillance-inference \
+  --region=us-central1 --project=adk-agents-518720 \
+  --update-env-vars="DETECTION_EXECUTION_MODE=no_abort,DESCRIPTION_MODE=frame_only"
+
+# Verify live active inference settings on Cloud Run or locally
+curl -s http://localhost:8000/api/v1/health | python3 -m json.tool
+```
 
 ## Quick Start (Docker Compose)
 

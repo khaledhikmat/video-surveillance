@@ -168,8 +168,13 @@ async def test_fastapi_e2e_infer_frame_evidence_and_review_resume(
         assert infer_data["detection_id"].startswith("det-")
         assert infer_data["frame_url"].startswith("/api/v1/evidence/")
         assert infer_data["clip_url"].startswith("/api/v1/evidence/")
+        assert infer_data["description"]
+        assert "[MOCK/frame_only]" in infer_data["description"]
+        assert infer_data["description_mode"] == "frame_only"
         assert infer_data["adk_session_id"]
         assert infer_data["interrupt_id"] == f"review_{infer_data['detection_id']}"
+        assert len(records["detections"]) == 1
+        assert records["detections"][0]["description"] == infer_data["description"]
 
         # 4. Serve extracted JPEG evidence frame & saved MP4 clip
         frame_resp = await client.get(infer_data["frame_url"])
@@ -236,6 +241,21 @@ async def test_fastapi_e2e_infer_frame_evidence_and_review_resume(
         )
         assert clear_resp.status_code == 200, clear_resp.text
         assert clear_resp.json()["status"] == "clear"
+
+        # 9. Verify DESCRIPTION_MODE=frame_and_clip end-to-end
+        monkeypatch.setenv("DESCRIPTION_MODE", "frame_and_clip")
+        clip_mode_resp = await client.post(
+            "/api/v1/infer",
+            headers={"X-API-Key": "e2e-secret-key"},
+            data={"tenant_id": "tenant-acme", "camera_id": "cam-e2e"},
+            files={"file": ("synthetic_5s_firearm.mp4", synthetic_mp4_path.read_bytes(), "video/mp4")},
+        )
+        assert clip_mode_resp.status_code == 200, clip_mode_resp.text
+        clip_mode_data = clip_mode_resp.json()
+        assert clip_mode_data["status"] == "pending_review"
+        assert clip_mode_data["description_mode"] == "frame_and_clip"
+        assert "[MOCK/frame_and_clip]" in clip_mode_data["description"]
+        assert "5-second MP4 clip" in clip_mode_data["description"]
 
 
 @pytest.mark.asyncio

@@ -154,6 +154,7 @@ export interface DetectionEvent {
   bounding_box?: number[] | null;
   bounding_box_json?: number[] | string | null;
   summary: string | null;
+  description?: string | null;
   frame_url: string | null;
   clip_url: string | null;
   adk_session_id: string | null;
@@ -176,6 +177,8 @@ export interface InferResponse {
   frame_url?: string | null;
   clip_url?: string | null;
   summary?: string | null;
+  description?: string | null;
+  description_mode?: string | null;
   reason?: string | null;
 }
 

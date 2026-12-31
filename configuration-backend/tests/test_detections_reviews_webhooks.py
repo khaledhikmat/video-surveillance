@@ -76,8 +76,15 @@ def test_detection_review_proxies_to_inference_and_records_deliveries(
     cam = client.post(
         "/api/v1/tenants/tenant-acme/cameras",
         headers=acme_headers,
-        json={"name": "Lobby North", "rtsp_url": "rtsp://lobby/north"},
+        json={"name": "Lobby North", "location": "Building A Lobby", "rtsp_url": "rtsp://lobby/north"},
     ).json()
+
+    inf_cfg = client.get(
+        f"/api/v1/cameras/{cam['id']}/inference-config",
+        headers=internal_headers,
+    )
+    assert inf_cfg.status_code == 200
+    assert inf_cfg.json()["camera_location"] == "Building A Lobby"
 
     det = client.post(
         "/api/v1/detections",
@@ -91,6 +98,7 @@ def test_detection_review_proxies_to_inference_and_records_deliveries(
             "timestamp_sec": 2.3,
             "bounding_box_json": [100, 200, 400, 500],
             "summary": "Person holding handgun near turnstile",
+            "description": "Individual in dark jacket holding a handgun near the Building A turnstile.",
             "frame_url": "/api/v1/evidence/det-001.jpg",
             "clip_url": "/api/v1/evidence/det-001.mp4",
             "adk_session_id": "sess-123",
@@ -100,6 +108,9 @@ def test_detection_review_proxies_to_inference_and_records_deliveries(
     )
     assert det.status_code == 201
     assert det.json()["status"] == "pending_review"
+    assert det.json()["description"] == (
+        "Individual in dark jacket holding a handgun near the Building A turnstile."
+    )
 
     # Verify detection_pending notification created
     notifs = client.get("/api/v1/tenants/tenant-acme/notifications", headers=acme_headers).json()
@@ -185,6 +196,9 @@ def test_detection_review_proxies_to_inference_and_records_deliveries(
     det_get = client.get("/api/v1/detections/det-001", headers=acme_headers).json()
     assert len(det_get["deliveries"]) == 1
     assert det_get["camera_name"] == "Lobby North"
+    assert det_get["description"] == (
+        "Individual in dark jacket holding a handgun near the Building A turnstile."
+    )
 
 
 def test_review_gracefully_handles_unreachable_inference_backend(
@@ -230,3 +244,55 @@ def test_review_gracefully_handles_unreachable_inference_backend(
     ).json()
     assert len(dismissed) == 1
     assert dismissed[0]["id"] == det["id"]
+
+
+def test_startup_adds_missing_description_column_to_legacy_db(tmp_path) -> None:
+    """Verifies idempotent schema upgrade adds description column to pre-existing DBs."""
+    from sqlalchemy import create_engine, inspect, text
+
+    from app.config import Settings
+    from app.main import create_app
+
+    db_file = tmp_path / "legacy.db"
+    db_url = f"sqlite:///{db_file}"
+    legacy_engine = create_engine(db_url)
+    with legacy_engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                CREATE TABLE detection_events (
+                    id VARCHAR(64) PRIMARY KEY,
+                    tenant_id VARCHAR(64) NOT NULL,
+                    camera_id VARCHAR(64) NOT NULL,
+                    appliance_id VARCHAR(64),
+                    detector_key VARCHAR(100) NOT NULL,
+                    confidence FLOAT NOT NULL,
+                    timestamp_sec FLOAT,
+                    bounding_box_json JSON,
+                    summary TEXT NOT NULL DEFAULT '',
+                    frame_url VARCHAR(1024),
+                    clip_url VARCHAR(1024),
+                    adk_session_id VARCHAR(128),
+                    adk_invocation_id VARCHAR(128),
+                    interrupt_id VARCHAR(128),
+                    status VARCHAR(32) NOT NULL DEFAULT 'pending_review',
+                    reviewed_by VARCHAR(200),
+                    reviewed_at DATETIME,
+                    review_notes TEXT,
+                    created_at DATETIME NOT NULL
+                )
+                """
+            )
+        )
+    legacy_engine.dispose()
+
+    app = create_app(
+        Settings(
+            database_url=db_url,
+            internal_service_api_key="test-key",
+            seed_demo_data=True,
+        )
+    )
+    with TestClient(app):
+        cols = {c["name"] for c in inspect(app.state.engine).get_columns("detection_events")}
+        assert "description" in cols

@@ -14,6 +14,7 @@ from google.adk.sessions.sqlite_session_service import SqliteSessionService
 from google.genai import types
 
 from app.agent import build_video_detection_workflow
+from app.describer import set_describer_callable
 from app.detectors import set_detector_callable
 from app.schemas import (
     ClearOrSkippedOutput,
@@ -56,6 +57,7 @@ def _make_mock_backend_and_webhooks(
                         "tenant_id": "tenant-acme",
                         "camera_id": "cam-1",
                         "camera_name": "Lobby North",
+                        "camera_location": "Main Floor Entrance",
                         "enabled": camera_enabled,
                         "is_paused": camera_paused,
                         "paused_until": "2099-01-01T00:00:00Z" if camera_paused else None,
@@ -179,6 +181,15 @@ async def test_workflow_hitl_confirm_dispatches_signed_webhook_across_restart(
 
     set_detector_callable(fake_detector)
 
+    async def fake_describer(ev, frame_bytes, mp4_bytes, mode):
+        assert frame_bytes[:2] == b"\xff\xd8"
+        assert mp4_bytes is None
+        assert mode == "frame_only"
+        assert ev.camera_location == "Main Floor Entrance"
+        return "Detailed triage brief: individual in black coat aiming a handgun near lobby turnstile."
+
+    set_describer_callable(fake_describer)
+
     db_path = str(tmp_path / "adk_sessions.db")
     workflow = build_video_detection_workflow()
     adk_app = App(
@@ -218,6 +229,7 @@ async def test_workflow_hitl_confirm_dispatches_signed_webhook_across_restart(
     assert reg["interrupt_id"] == paused_interrupt_id
     assert reg["adk_session_id"] == "sess-confirm-1"
     assert reg["adk_invocation_id"] == paused_invocation_id
+    assert "Detailed triage brief:" in reg["description"]
     # Evidence JPEG frame was actually extracted by ffmpeg
     frame_file = tmp_path / "evidence" / f"{reg['id']}.jpg"
     assert frame_file.exists() and frame_file.stat().st_size > 100
@@ -279,6 +291,7 @@ async def test_workflow_hitl_confirm_dispatches_signed_webhook_across_restart(
     assert payload["camera_id"] == "cam-1"
     assert payload["camera_name"] == "Lobby North"
     assert payload["detector_key"] == "firearm"
+    assert "Detailed triage brief:" in payload["description"]
     assert payload["reviewed_by"] == "soc-analyst@acme.com"
     assert payload["frame_url"].startswith("http://localhost:8000/api/v1/evidence/")
     assert payload["clip_url"].startswith("http://localhost:8000/api/v1/evidence/")
@@ -320,6 +333,11 @@ async def test_workflow_hitl_dismiss_skips_webhooks(
         return DetectorResult(detector_key=spec.key, detected=False, confidence=0.01)
 
     set_detector_callable(fake_detector)
+
+    async def fake_describer_dismiss(ev, frame_bytes, mp4_bytes, mode):
+        return "Appears to be a curved umbrella handle held at waist height."
+
+    set_describer_callable(fake_describer_dismiss)
 
     db_path = str(tmp_path / "adk_sessions_dismiss.db")
     adk_app = App(

@@ -297,6 +297,7 @@ class CameraInferenceConfigResponse(BaseModel):
     tenant_id: str
     camera_id: str
     camera_name: str
+    camera_location: str = ""
     enabled: bool
     is_paused: bool
     paused_until: datetime | None
@@ -383,6 +384,7 @@ class DetectionCreate(BaseModel):
     timestamp_sec: float | None = Field(default=None, ge=0.0)
     bounding_box_json: Any = None
     summary: str = ""
+    description: str = ""
     frame_url: str | None = None
     clip_url: str | None = None
     adk_session_id: str | None = None
@@ -415,6 +417,7 @@ class DetectionResponse(ORMBase):
     timestamp_sec: float | None
     bounding_box_json: Any
     summary: str
+    description: str = ""
     frame_url: str | None
     clip_url: str | None
     adk_session_id: str | None

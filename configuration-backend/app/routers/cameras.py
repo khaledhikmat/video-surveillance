@@ -290,6 +290,7 @@ def get_camera_inference_config(
         tenant_id=camera.tenant_id,
         camera_id=camera.id,
         camera_name=camera.name,
+        camera_location=camera.location,
         enabled=camera.enabled,
         is_paused=is_paused,
         paused_until=ensure_utc(camera.paused_until),

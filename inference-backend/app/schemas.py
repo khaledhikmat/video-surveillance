@@ -23,6 +23,7 @@ class CameraInferenceConfig(BaseModel):
     tenant_id: str
     camera_id: str
     camera_name: str = ""
+    camera_location: str = ""
     enabled: bool = True
     is_paused: bool = False
     paused_until: str | None = None
@@ -39,6 +40,7 @@ class InferenceInput(BaseModel):
     clip_filename: str = ""
     captured_at: str | None = None
     camera_name: str = ""
+    camera_location: str = ""
     detectors: list[DetectorSpec] | None = None
     skip_remote_config: bool = False
 
@@ -49,6 +51,7 @@ class ResolvedInferenceContext(BaseModel):
     tenant_id: str
     camera_id: str
     camera_name: str
+    camera_location: str = ""
     appliance_id: str
     clip_path: str
     clip_filename: str
@@ -71,6 +74,27 @@ class DetectorResult(BaseModel):
     summary: str = ""
 
 
+DescriptionExecutionMode = Literal["frame_only", "frame_and_clip", "disabled", "fallback"]
+
+
+class SceneDescriptionResponse(BaseModel):
+    """Structured triage description returned by Gemini in describe_detection_node."""
+
+    scene_description: str = Field(
+        description=(
+            "Detailed 2-4 sentence factual description of what is visible, covering subjects, "
+            "detected object or hazard characteristics, spatial position, and observed actions."
+        )
+    )
+    false_positive_notes: str = Field(
+        default="",
+        description=(
+            "Concise note on any visual ambiguity, occlusion, or benign lookalike the human "
+            "reviewer should check (leave empty if visually unambiguous)."
+        ),
+    )
+
+
 class ParallelDetectionOutput(BaseModel):
     """Output emitted by ParallelEarlyAbortDetectorNode."""
 
@@ -83,14 +107,42 @@ class ParallelDetectionOutput(BaseModel):
     tenant_id: str = ""
     camera_id: str = ""
     camera_name: str = ""
+    camera_location: str = ""
     appliance_id: str = ""
     clip_path: str = ""
     clip_filename: str = ""
     captured_at: str = ""
 
 
+class ExtractedEvidenceOutput(BaseModel):
+    """Output emitted by extract_frame_node after ffmpeg frame capture and GCS upload."""
+
+    detection_id: str
+    tenant_id: str
+    camera_id: str
+    camera_name: str
+    camera_location: str = ""
+    appliance_id: str
+    clip_path: str
+    clip_filename: str = ""
+    frame_path: str
+    frame_url: str
+    clip_url: str
+    captured_at: str
+    aborted_early: bool = False
+    cancelled_detectors: list[str] = Field(default_factory=list)
+    detection: DetectorResult
+
+
+class DescribedEvidenceOutput(ExtractedEvidenceOutput):
+    """Output emitted by describe_detection_node with an operator-facing scene description."""
+
+    description: str = ""
+    description_mode: DescriptionExecutionMode = "frame_only"
+
+
 class EvidenceCaptureOutput(BaseModel):
-    """Output emitted by extract_frame_node after frame extraction & registration."""
+    """Output emitted by register_review_node after pending_review registration."""
 
     detection_id: str
     interrupt_id: str
@@ -99,6 +151,7 @@ class EvidenceCaptureOutput(BaseModel):
     tenant_id: str
     camera_id: str
     camera_name: str
+    camera_location: str = ""
     appliance_id: str
     frame_path: str
     frame_url: str
@@ -107,6 +160,8 @@ class EvidenceCaptureOutput(BaseModel):
     aborted_early: bool = False
     cancelled_detectors: list[str] = Field(default_factory=list)
     detection: DetectorResult
+    description: str = ""
+    description_mode: DescriptionExecutionMode = "frame_only"
 
 
 class HumanReviewDecision(BaseModel):
@@ -169,6 +224,8 @@ class InferResponse(BaseModel):
     frame_url: str | None = None
     clip_url: str | None = None
     summary: str | None = None
+    description: str | None = None
+    description_mode: str | None = None
     adk_session_id: str | None = None
     adk_invocation_id: str | None = None
     interrupt_id: str | None = None

@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from app.app_utils.services import reset_session_service_cache
+from app.describer import reset_describer_callable
 from app.detectors import reset_detector_callable
 from app.tools import reset_http_client_factory
 
@@ -42,8 +43,10 @@ def synthetic_mp4_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def reset_overrides():
     """Ensures every test starts and ends with clean global overrides."""
     reset_detector_callable()
+    reset_describer_callable()
     reset_http_client_factory()
     yield
     reset_detector_callable()
+    reset_describer_callable()
     reset_http_client_factory()
     reset_session_service_cache()

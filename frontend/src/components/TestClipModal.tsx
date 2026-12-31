@@ -198,11 +198,27 @@ export const TestClipModal: React.FC<TestClipModalProps> = ({
               </div>
             )}
 
-            {(result.summary || result.reason) && (
-              <p className="text-xs leading-relaxed text-slate-300">
-                {result.summary || result.reason}
-              </p>
+            {result.description && (
+              <div className="rounded-lg border border-indigo-500/30 bg-indigo-950/25 p-2.5">
+                <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-indigo-300">
+                  <span>Scene Description</span>
+                  {result.description_mode && (
+                    <span className="font-mono text-indigo-400/80">{result.description_mode}</span>
+                  )}
+                </div>
+                <p className="mt-1 whitespace-pre-line text-xs leading-relaxed text-slate-200">
+                  {result.description}
+                </p>
+              </div>
             )}
+
+            {(result.summary || result.reason) &&
+              (!result.description ||
+                (result.summary && result.summary.trim() !== result.description.trim())) && (
+                <p className="text-xs leading-relaxed text-slate-300">
+                  {result.summary || result.reason}
+                </p>
+              )}
 
             {result.frame_url && (
               <img

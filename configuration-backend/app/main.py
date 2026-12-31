@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 
 from app.config import Settings, get_settings
 from app.database import Base, create_db_engine, create_session_factory
@@ -30,8 +30,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     session_factory = create_session_factory(engine)
     notifier = NotifierService(cfg)
 
+    def _ensure_schema_columns() -> None:
+        inspector = inspect(engine)
+        if not inspector.has_table("detection_events"):
+            return
+        existing_cols = {col["name"] for col in inspector.get_columns("detection_events")}
+        if "description" not in existing_cols:
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "ALTER TABLE detection_events "
+                        "ADD COLUMN description TEXT NOT NULL DEFAULT ''"
+                    )
+                )
+
     def _init_db() -> None:
         Base.metadata.create_all(bind=engine)
+        _ensure_schema_columns()
         with session_factory() as db:
             seed_database(db, seed_demo_data=cfg.seed_demo_data)
 

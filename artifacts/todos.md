@@ -14,6 +14,7 @@ Inference Layer:
     - [ ] How many inference backend instances we need to serve 40 cameras?
 - [ ] We need a step to ask the LLM to describe the detected frame
 - [ ] Implement custom OTEL Metrics => Cloud Monitoring => Metrics Explorer for custom metrics
+- [ ] Support local models
 
 User Interface:
 - [x] Protect the UI using Cloud Run IAP

@@ -310,6 +310,30 @@ cd frontend && npx tsc --noEmit && npm run build
 python3 scripts/e2e_smoke.py
 ```
 
+### Viewing and Setting Env Vars
+
+```bash
+# 1. View Current Env Vars & Secrets on Cloud Run
+gcloud run services describe video-surveillance-inference \
+  --region=us-central1 \
+  --project=adk-agents-518720 \
+  --format='yaml(spec.template.spec.containers[0].env)'
+
+# 2. Update Env Vars Live (~5 seconds, no rebuild needed)
+gcloud run services update video-surveillance-inference \
+  --region=us-central1 \
+  --project=adk-agents-518720 \
+  --update-env-vars="DETECTION_EXECUTION_MODE=no_abort,DESCRIPTION_MODE=frame_only"
+
+# 3. Remove an Env Var (revert to default)
+gcloud run services update video-surveillance-inference \
+  --region=us-central1 \
+  --project=adk-agents-518720 \
+  --remove-env-vars="DESCRIPTION_MODEL"
+
+## Just avoid --set-env-vars when making quick tweaks—--set-env-vars wipes all unspecified env vars, whereas --update-env-vars only updates the keys you list!
+```
+
 ### Submitting CURL commands
 
 ```bash

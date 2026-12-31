@@ -24,6 +24,10 @@ export CLOUDSQL_CONN="${PROJECT_ID}:${REGION}:${SQL_INSTANCE}"
 # Cloud Storage (evidence frames & 5s MP4 clips)
 export EVIDENCE_BUCKET="${EVIDENCE_BUCKET:-${PROJECT_ID}-video-evidence}"
 
+# Cloud Tasks queue (durable async inference dispatch)
+export CLOUD_TASKS_QUEUE_NAME="${CLOUD_TASKS_QUEUE_NAME:-video-surveillance-infer-queue}"
+export CLOUD_TASKS_QUEUE="projects/${PROJECT_ID}/locations/${REGION}/queues/${CLOUD_TASKS_QUEUE_NAME}"
+
 # Cloud Run service names
 export SVC_CONFIG="${SVC_CONFIG:-video-surveillance-config}"
 export SVC_INFERENCE="${SVC_INFERENCE:-video-surveillance-inference}"
@@ -48,9 +52,15 @@ export SECRET_GEMINI_API_KEY="${SECRET_GEMINI_API_KEY:-vs-gemini-api-key}"
 export SECRET_INTERNAL_API_KEY="${SECRET_INTERNAL_API_KEY:-vs-internal-api-key}"
 export SECRET_DB_PASSWORD="${SECRET_DB_PASSWORD:-vs-db-password}"
 
-# Inference model settings
+# Inference model & async/GCS ingest settings
 export DETECTOR_MODEL="${DETECTOR_MODEL:-gemini-helium}"
 export DESCRIPTION_MODE="${DESCRIPTION_MODE:-frame_only}" # frame_only | frame_and_clip | disabled
 export DESCRIPTION_MODEL="${DESCRIPTION_MODEL:-}"
 export DETECTION_EXECUTION_MODE="${DETECTION_EXECUTION_MODE:-respect_detector}" # respect_detector | no_abort | abort_on_first
+export INFER_DEFAULT_MODE="${INFER_DEFAULT_MODE:-sync}" # sync | async
+export INFER_QUEUE_BACKEND="${INFER_QUEUE_BACKEND:-cloud_tasks}" # cloud_tasks | memory
+export INFER_WORKERS="${INFER_WORKERS:-4}"
+export INFER_QUEUE_MAX_SIZE="${INFER_QUEUE_MAX_SIZE:-128}"
+export GOOGLE_GENAI_USE_VERTEXAI="${GOOGLE_GENAI_USE_VERTEXAI:-false}" # true enables native Vertex AI Part.from_uri("gs://...")
+export GOOGLE_CLOUD_LOCATION="${GOOGLE_CLOUD_LOCATION:-global}"
 export MOCK_INFERENCE="${MOCK_INFERENCE:-false}"

@@ -18,6 +18,8 @@ gcloud services enable \
   sqladmin.googleapis.com \
   secretmanager.googleapis.com \
   storage.googleapis.com \
+  cloudtasks.googleapis.com \
+  aiplatform.googleapis.com \
   iam.googleapis.com \
   iamcredentials.googleapis.com \
   sts.googleapis.com \
@@ -48,6 +50,21 @@ if ! gcloud storage buckets describe "gs://${EVIDENCE_BUCKET}" \
     --project="${PROJECT_ID}"
 else
   echo "    Already exists: gs://${EVIDENCE_BUCKET}"
+fi
+
+echo "==> Ensuring Cloud Tasks queue (${CLOUD_TASKS_QUEUE_NAME})..."
+if ! gcloud tasks queues describe "${CLOUD_TASKS_QUEUE_NAME}" \
+  --location="${REGION}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+  gcloud tasks queues create "${CLOUD_TASKS_QUEUE_NAME}" \
+    --location="${REGION}" \
+    --max-dispatches-per-second=20 \
+    --max-concurrent-dispatches=16 \
+    --max-attempts=5 \
+    --min-backoff=5s \
+    --max-backoff=60s \
+    --project="${PROJECT_ID}"
+else
+  echo "    Already exists: ${CLOUD_TASKS_QUEUE}"
 fi
 
 echo "==> Ensuring Cloud SQL PostgreSQL 15 instance (${SQL_INSTANCE}, tier=${SQL_TIER})..."
@@ -117,6 +134,24 @@ done
 gcloud storage buckets add-iam-policy-binding "gs://${EVIDENCE_BUCKET}" \
   --member="serviceAccount:${SA_INFERENCE}" \
   --role="roles/storage.objectAdmin" >/dev/null
+
+# Allow vs-inference-sa to sign GCS V4 upload URLs keylessly via IAM signBlob
+gcloud iam service-accounts add-iam-policy-binding "${SA_INFERENCE}" \
+  --member="serviceAccount:${SA_INFERENCE}" \
+  --role="roles/iam.serviceAccountTokenCreator" \
+  --project="${PROJECT_ID}" >/dev/null
+
+# Allow vs-inference-sa to call Vertex AI directly when GOOGLE_GENAI_USE_VERTEXAI=true
+gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+  --member="serviceAccount:${SA_INFERENCE}" \
+  --role="roles/aiplatform.user" \
+  --condition=None >/dev/null
+
+# Allow vs-inference-sa to enqueue async jobs into Cloud Tasks
+gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+  --member="serviceAccount:${SA_INFERENCE}" \
+  --role="roles/cloudtasks.enqueuer" \
+  --condition=None >/dev/null
 
 echo ""
 echo "Bootstrap complete! Next step:"

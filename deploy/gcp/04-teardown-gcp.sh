@@ -24,6 +24,10 @@ if [ "${DELETE_ALL}" = "--all" ]; then
   echo "==> Permanently deleting GCS bucket gs://${EVIDENCE_BUCKET}..."
   gcloud storage rm --recursive "gs://${EVIDENCE_BUCKET}" --project="${PROJECT_ID}" || true
 
+  echo "==> Permanently deleting Cloud Tasks queue ${CLOUD_TASKS_QUEUE_NAME}..."
+  gcloud tasks queues delete "${CLOUD_TASKS_QUEUE_NAME}" \
+    --location="${REGION}" --project="${PROJECT_ID}" --quiet || true
+
   echo "==> Permanently deleting Artifact Registry repo ${AR_REPO}..."
   gcloud artifacts repositories delete "${AR_REPO}" \
     --location="${REGION}" --project="${PROJECT_ID}" --quiet || true

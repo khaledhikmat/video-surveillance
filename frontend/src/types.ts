@@ -179,7 +179,9 @@ export interface DetectionEvent {
 }
 
 export interface InferResponse {
-  status: 'clear' | 'skipped' | 'pending_review' | string;
+  status: 'clear' | 'skipped' | 'pending_review' | 'accepted' | string;
+  job_id?: string | null;
+  status_url?: string | null;
   detection_id?: string | null;
   detector_key?: string | null;
   confidence?: number | null;
@@ -188,10 +190,25 @@ export interface InferResponse {
   matched_detections?: MatchedDetection[];
   frame_url?: string | null;
   clip_url?: string | null;
+  clip_gcs_uri?: string | null;
   summary?: string | null;
   description?: string | null;
   description_mode?: string | null;
   reason?: string | null;
+}
+
+export interface InferJobStatus {
+  job_id: string;
+  status: 'queued' | 'processing' | 'completed' | 'failed';
+  tenant_id: string;
+  camera_id: string;
+  appliance_id: string;
+  clip_gcs_uri?: string | null;
+  queued_at: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+  result?: InferResponse | null;
+  error?: string | null;
 }
 
 export type NotificationSeverity = 'info' | 'warning' | 'critical';

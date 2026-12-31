@@ -31,6 +31,10 @@ services:
       DESCRIPTION_MODE: ${DESCRIPTION_MODE:-frame_only}
       DESCRIPTION_MODEL: ${DESCRIPTION_MODEL:-}
       DETECTION_EXECUTION_MODE: ${DETECTION_EXECUTION_MODE:-respect_detector}
+      INFER_DEFAULT_MODE: ${INFER_DEFAULT_MODE:-sync}
+      INFER_QUEUE_BACKEND: ${INFER_QUEUE_BACKEND:-memory}
+      INFER_WORKERS: ${INFER_WORKERS:-4}
+      INFER_QUEUE_MAX_SIZE: ${INFER_QUEUE_MAX_SIZE:-128}
       MOCK_INFERENCE: ${MOCK_INFERENCE:-false}
       INTERNAL_SERVICE_API_KEY: ${INTERNAL_SERVICE_API_KEY:-dev-internal-key}
       CONFIG_BACKEND_URL: http://configuration-backend:8001
@@ -117,6 +121,8 @@ services:
       CONFIG_BACKEND_URL: http://configuration-backend:8001
       INFERENCE_BACKEND_URL: http://inference-backend:8000
       API_KEY: acme-dev-api-key
+      UPLOAD_MODE: ${UPLOAD_MODE:-http}
+      INFER_ASYNC: ${INFER_ASYNC:-true}
       POLL_INTERVAL: 5s
       HEARTBEAT_INTERVAL: 10s
       SEGMENT_DURATION: 5s

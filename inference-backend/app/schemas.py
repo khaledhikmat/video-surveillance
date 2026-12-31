@@ -36,8 +36,9 @@ class InferenceInput(BaseModel):
     tenant_id: str
     camera_id: str
     appliance_id: str = "manual-upload"
-    clip_path: str
+    clip_path: str = ""
     clip_filename: str = ""
+    clip_gcs_uri: str | None = None
     captured_at: str | None = None
     camera_name: str = ""
     camera_location: str = ""
@@ -53,8 +54,9 @@ class ResolvedInferenceContext(BaseModel):
     camera_name: str
     camera_location: str = ""
     appliance_id: str
-    clip_path: str
-    clip_filename: str
+    clip_path: str = ""
+    clip_filename: str = ""
+    clip_gcs_uri: str | None = None
     captured_at: str
     detectors: list[DetectorSpec] = Field(default_factory=list)
     skip_reason: str | None = None
@@ -113,6 +115,7 @@ class ParallelDetectionOutput(BaseModel):
     appliance_id: str = ""
     clip_path: str = ""
     clip_filename: str = ""
+    clip_gcs_uri: str | None = None
     captured_at: str = ""
 
 
@@ -125,8 +128,9 @@ class ExtractedEvidenceOutput(BaseModel):
     camera_name: str
     camera_location: str = ""
     appliance_id: str
-    clip_path: str
+    clip_path: str = ""
     clip_filename: str = ""
+    clip_gcs_uri: str | None = None
     frame_path: str
     frame_url: str
     clip_url: str
@@ -220,9 +224,11 @@ class ClearOrSkippedOutput(BaseModel):
 
 
 class InferResponse(BaseModel):
-    """REST response contract for POST /api/v1/infer."""
+    """REST response contract for POST /api/v1/infer and POST /api/v1/infer/uri."""
 
-    status: Literal["clear", "skipped", "pending_review"]
+    status: Literal["clear", "skipped", "pending_review", "accepted"]
+    job_id: str | None = None
+    status_url: str | None = None
     detection_id: str | None = None
     detector_key: str | None = None
     confidence: float | None = None
@@ -231,6 +237,7 @@ class InferResponse(BaseModel):
     matched_detections: list[DetectorResult] = Field(default_factory=list)
     frame_url: str | None = None
     clip_url: str | None = None
+    clip_gcs_uri: str | None = None
     summary: str | None = None
     description: str | None = None
     description_mode: str | None = None
@@ -238,6 +245,55 @@ class InferResponse(BaseModel):
     adk_invocation_id: str | None = None
     interrupt_id: str | None = None
     reason: str | None = None
+
+
+class SignedUploadRequest(BaseModel):
+    """Request to mint a short-lived GCS V4 signed PUT URL for direct appliance upload."""
+
+    tenant_id: str
+    camera_id: str
+    appliance_id: str = "manual-upload"
+    filename: str = "clip.mp4"
+    content_type: str = "video/mp4"
+
+
+class SignedUploadResponse(BaseModel):
+    """Response containing a direct GCS signed upload URL and target gs:// URI."""
+
+    upload_url: str
+    gcs_uri: str
+    bucket: str
+    blob_name: str
+    method: Literal["PUT"] = "PUT"
+    content_type: str = "video/mp4"
+    expires_in_sec: int
+
+
+class InferUriRequest(BaseModel):
+    """JSON trigger to analyze a 5-second MP4 already uploaded to GCS (gs://...)."""
+
+    tenant_id: str
+    camera_id: str
+    appliance_id: str = "manual-upload"
+    gcs_uri: str
+    captured_at: str | None = None
+    mode: Literal["sync", "async"] | None = None
+
+
+class InferJobStatusResponse(BaseModel):
+    """Status snapshot for an asynchronous 202 Accepted inference job."""
+
+    job_id: str
+    status: Literal["queued", "processing", "completed", "failed"]
+    tenant_id: str
+    camera_id: str
+    appliance_id: str
+    clip_gcs_uri: str | None = None
+    queued_at: str
+    started_at: str | None = None
+    finished_at: str | None = None
+    result: InferResponse | None = None
+    error: str | None = None
 
 
 class ReviewDecisionRequest(BaseModel):

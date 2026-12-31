@@ -130,7 +130,7 @@ async def create_detection(
 
     effective_appliance_id = (
         None
-        if payload.appliance_id in (None, "", "manual-upload")
+        if payload.appliance_id in (None, "", "manual-upload", "gcs-event")
         else payload.appliance_id
     )
     if effective_appliance_id is not None:

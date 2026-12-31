@@ -10,7 +10,8 @@ import pytest
 from app.app_utils.services import reset_session_service_cache
 from app.describer import reset_describer_callable
 from app.detectors import reset_detector_callable
-from app.tools import reset_http_client_factory
+from app.queue import reset_cloud_tasks_dispatcher
+from app.tools import reset_gcs_overrides, reset_http_client_factory
 
 
 @pytest.fixture(scope="session")
@@ -45,8 +46,12 @@ def reset_overrides():
     reset_detector_callable()
     reset_describer_callable()
     reset_http_client_factory()
+    reset_gcs_overrides()
+    reset_cloud_tasks_dispatcher()
     yield
     reset_detector_callable()
     reset_describer_callable()
     reset_http_client_factory()
+    reset_gcs_overrides()
+    reset_cloud_tasks_dispatcher()
     reset_session_service_cache()

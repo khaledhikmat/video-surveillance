@@ -14,6 +14,9 @@ const (
 	RoleWorker  = "worker"
 	RoleManager = "manager"
 	RoleHybrid  = "hybrid"
+
+	UploadModeHTTP         = "http"
+	UploadModeGCSSignedURL = "gcs_signed_url"
 )
 
 // Config holds runtime settings for the edge appliance pod.
@@ -26,6 +29,8 @@ type Config struct {
 	ConfigBackendURL    string
 	InferenceBackendURL string
 	APIKey              string
+	UploadMode          string
+	InferAsync          bool
 	PollInterval        time.Duration
 	HeartbeatInterval   time.Duration
 	ReconcileInterval   time.Duration
@@ -69,6 +74,11 @@ func (c Config) Validate() error {
 	}
 	if c.IsWorker() && strings.TrimSpace(c.InferenceBackendURL) == "" {
 		return errors.New("INFERENCE_BACKEND_URL must not be empty for worker/hybrid roles")
+	}
+	switch c.UploadMode {
+	case UploadModeHTTP, UploadModeGCSSignedURL:
+	default:
+		return fmt.Errorf("invalid UPLOAD_MODE %q: must be http or gcs_signed_url", c.UploadMode)
 	}
 	if c.PollInterval <= 0 {
 		return fmt.Errorf("POLL_INTERVAL must be > 0, got %s", c.PollInterval)
@@ -142,6 +152,12 @@ func LoadWithEnv(args []string, getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 
+	uploadModeDefault := strings.ToLower(strings.TrimSpace(envString(getenv, "UPLOAD_MODE", UploadModeHTTP)))
+	inferAsyncDefault, err := envBool(getenv, "INFER_ASYNC", true)
+	if err != nil {
+		return Config{}, err
+	}
+
 	cfg := Config{
 		TenantID:            envString(getenv, "TENANT_ID", "tenant-acme"),
 		ApplianceID:         applianceIDDefault,
@@ -151,6 +167,8 @@ func LoadWithEnv(args []string, getenv func(string) string) (Config, error) {
 		ConfigBackendURL:    strings.TrimRight(envString(getenv, "CONFIG_BACKEND_URL", "http://localhost:8001"), "/"),
 		InferenceBackendURL: strings.TrimRight(envString(getenv, "INFERENCE_BACKEND_URL", "http://localhost:8000"), "/"),
 		APIKey:              envString(getenv, "API_KEY", "acme-dev-api-key"),
+		UploadMode:          uploadModeDefault,
+		InferAsync:          inferAsyncDefault,
 		PollInterval:        pollDefault,
 		HeartbeatInterval:   heartbeatDefault,
 		ReconcileInterval:   reconcileDefault,
@@ -172,6 +190,8 @@ func LoadWithEnv(args []string, getenv func(string) string) (Config, error) {
 	fs.StringVar(&cfg.ConfigBackendURL, "config-backend-url", cfg.ConfigBackendURL, "Configuration backend URL (env: CONFIG_BACKEND_URL)")
 	fs.StringVar(&cfg.InferenceBackendURL, "inference-backend-url", cfg.InferenceBackendURL, "Inference backend URL (env: INFERENCE_BACKEND_URL)")
 	fs.StringVar(&cfg.APIKey, "api-key", cfg.APIKey, "API key sent via X-API-Key (env: API_KEY)")
+	fs.StringVar(&cfg.UploadMode, "upload-mode", cfg.UploadMode, "Clip upload mode: http | gcs_signed_url (env: UPLOAD_MODE)")
+	fs.BoolVar(&cfg.InferAsync, "infer-async", cfg.InferAsync, "Use fire-and-forget 202 Accepted async inference (env: INFER_ASYNC)")
 	fs.DurationVar(&cfg.PollInterval, "poll-interval", cfg.PollInterval, "Config poll interval (env: POLL_INTERVAL)")
 	fs.DurationVar(&cfg.HeartbeatInterval, "heartbeat-interval", cfg.HeartbeatInterval, "Heartbeat interval (env: HEARTBEAT_INTERVAL)")
 	fs.DurationVar(&cfg.ReconcileInterval, "reconcile-interval", cfg.ReconcileInterval, "Manager reconcile interval (env: RECONCILE_INTERVAL)")
@@ -188,6 +208,7 @@ func LoadWithEnv(args []string, getenv func(string) string) (Config, error) {
 	}
 
 	cfg.Role = strings.ToLower(strings.TrimSpace(cfg.Role))
+	cfg.UploadMode = strings.ToLower(strings.TrimSpace(cfg.UploadMode))
 	cfg.ConfigBackendURL = strings.TrimRight(strings.TrimSpace(cfg.ConfigBackendURL), "/")
 	cfg.InferenceBackendURL = strings.TrimRight(strings.TrimSpace(cfg.InferenceBackendURL), "/")
 	if strings.TrimSpace(cfg.ApplianceName) == "" {
@@ -245,6 +266,21 @@ func envInt(getenv func(string) string, key string, fallback int) (int, error) {
 		return 0, fmt.Errorf("invalid %s=%q: %w", key, raw, err)
 	}
 	return v, nil
+}
+
+func envBool(getenv func(string) string, key string, fallback bool) (bool, error) {
+	raw := strings.TrimSpace(strings.ToLower(getenv(key)))
+	if raw == "" {
+		return fallback, nil
+	}
+	switch raw {
+	case "1", "true", "yes", "on":
+		return true, nil
+	case "0", "false", "no", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid %s=%q: expected boolean", key, raw)
+	}
 }
 
 func envDuration(getenv func(string) string, key string, fallback time.Duration) (time.Duration, error) {

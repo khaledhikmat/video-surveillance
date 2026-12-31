@@ -137,25 +137,33 @@ async def analyze_clip_with_gemini(
     mp4_bytes: bytes,
     context: ResolvedInferenceContext,
 ) -> DetectorResult:
-    """Runs Gemini multimodal video understanding against inline 5-second MP4 bytes."""
+    """Runs Gemini multimodal video understanding via Vertex AI gs:// URI or inline MP4 bytes."""
     settings = get_settings()
     if settings.mock_inference:
         return await analyze_clip_mock(spec, mp4_bytes, context)
 
-    if len(mp4_bytes) > 19 * 1024 * 1024:
-        raise ValueError(
-            f"Clip is {len(mp4_bytes) / (1024 * 1024):.1f} MB, exceeding the 19 MB inline Gemini limit. "
-            "Upload a shorter ~5-second MP4 clip."
+    use_gcs_uri = settings.use_vertex_ai and bool(context.clip_gcs_uri)
+    if use_gcs_uri:
+        video_part = types.Part.from_uri(
+            file_uri=context.clip_gcs_uri,  # type: ignore[arg-type]
+            mime_type="video/mp4",
         )
+    else:
+        if len(mp4_bytes) > 19 * 1024 * 1024:
+            raise ValueError(
+                f"Clip is {len(mp4_bytes) / (1024 * 1024):.1f} MB, exceeding the 19 MB inline Gemini limit. "
+                "Upload a shorter ~5-second MP4 clip or use Vertex AI with GCS upload."
+            )
+        video_part = types.Part.from_bytes(data=mp4_bytes, mime_type="video/mp4")
 
     client = _get_genai_client()
     prompt = _build_detector_prompt(spec, context)
     logger.info(
-        "Running Gemini detector=%s model=%s clip=%s bytes=%d",
+        "Running Gemini detector=%s model=%s input=%s clip=%s",
         spec.key,
         settings.detector_model,
-        context.clip_filename or context.clip_path,
-        len(mp4_bytes),
+        "vertex_gcs_uri" if use_gcs_uri else f"inline_bytes({len(mp4_bytes)})",
+        context.clip_gcs_uri or context.clip_filename or context.clip_path,
     )
 
     gen_config = types.GenerateContentConfig(
@@ -169,10 +177,7 @@ async def analyze_clip_with_gemini(
     response = await asyncio.wait_for(
         client.aio.models.generate_content(
             model=settings.detector_model,
-            contents=[
-                types.Part.from_bytes(data=mp4_bytes, mime_type="video/mp4"),
-                prompt,
-            ],
+            contents=[video_part, prompt],
             config=gen_config,
         ),
         timeout=50.0,
@@ -263,8 +268,31 @@ class ParallelEarlyAbortDetectorNode(Node):
             )
             return
 
-        clip_file = Path(resolved.clip_path)
-        mp4_bytes = clip_file.read_bytes() if clip_file.exists() else b""
+        clip_path_str = resolved.clip_path
+        mp4_bytes = b""
+        settings = get_settings()
+        use_vertex_gcs_uri = (
+            settings.use_vertex_ai
+            and bool(resolved.clip_gcs_uri)
+            and not settings.mock_inference
+            and self.detector_fn is None
+            and _detector_override is None
+        )
+        if not use_vertex_gcs_uri:
+            clip_file = Path(clip_path_str) if clip_path_str else None
+            if (clip_file is None or not clip_file.is_file()) and resolved.clip_gcs_uri:
+                from app.tools import download_gcs_uri_to_file
+
+                fallback_name = resolved.clip_filename or Path(resolved.clip_gcs_uri).name or "clip.mp4"
+                target_path = settings.evidence_dir / fallback_name
+                await download_gcs_uri_to_file(resolved.clip_gcs_uri, target_path)
+                clip_file = target_path
+                clip_path_str = str(target_path)
+                resolved = resolved.model_copy(
+                    update={"clip_path": clip_path_str, "clip_filename": fallback_name}
+                )
+            if clip_file is not None and clip_file.is_file():
+                mp4_bytes = clip_file.read_bytes()
 
         task_to_spec: dict[asyncio.Task[DetectorResult], DetectorSpec] = {
             asyncio.create_task(
@@ -360,6 +388,7 @@ class ParallelEarlyAbortDetectorNode(Node):
             appliance_id=resolved.appliance_id,
             clip_path=resolved.clip_path,
             clip_filename=resolved.clip_filename,
+            clip_gcs_uri=resolved.clip_gcs_uri,
             captured_at=resolved.captured_at,
         )
 

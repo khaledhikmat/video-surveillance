@@ -5,6 +5,7 @@ import type {
   DetectionEvent,
   DetectionStatus,
   DetectorDefinition,
+  InferJobStatus,
   InferResponse,
   NotificationItem,
   ReconcileResult,
@@ -402,6 +403,7 @@ export const api = {
     tenantId: string;
     cameraId: string;
     applianceId?: string;
+    mode?: 'sync' | 'async';
   }) => {
     const form = new FormData();
     form.append('file', params.file);
@@ -409,6 +411,9 @@ export const api = {
     form.append('camera_id', params.cameraId);
     form.append('appliance_id', params.applianceId || 'manual-upload');
     form.append('captured_at', new Date().toISOString());
+    if (params.mode) {
+      form.append('mode', params.mode);
+    }
 
     return request<InferResponse>(
       '/api/v1/infer',
@@ -419,6 +424,13 @@ export const api = {
       { useInternalKey: true }
     );
   },
+
+  getInferJob: (jobId: string) =>
+    request<InferJobStatus>(
+      `/api/v1/infer/jobs/${encodeURIComponent(jobId)}`,
+      {},
+      { useInternalKey: true }
+    ),
 
   // Notifications & SSE
   listNotifications: (tenantId: string, unreadOnly = false) =>

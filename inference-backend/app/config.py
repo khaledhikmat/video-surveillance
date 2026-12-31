@@ -2,11 +2,31 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
+logger = logging.getLogger(__name__)
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+DescriptionMode = Literal["frame_only", "frame_and_clip", "disabled"]
+
+_DESCRIPTION_MODE_ALIASES: dict[str, DescriptionMode] = {
+    "frame_only": "frame_only",
+    "frame": "frame_only",
+    "jpeg": "frame_only",
+    "image": "frame_only",
+    "frame_and_clip": "frame_and_clip",
+    "both": "frame_and_clip",
+    "frame+clip": "frame_and_clip",
+    "clip": "frame_and_clip",
+    "disabled": "disabled",
+    "off": "disabled",
+    "none": "disabled",
+    "false": "disabled",
+}
 
 
 def _parse_bool(value: str | None, default: bool = False) -> bool:
@@ -15,9 +35,29 @@ def _parse_bool(value: str | None, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def parse_description_mode(
+    value: str | None,
+    default: DescriptionMode = "frame_only",
+) -> DescriptionMode:
+    """Normalizes DESCRIPTION_MODE into 'frame_only', 'frame_and_clip', or 'disabled'."""
+    if value is None or not value.strip():
+        return default
+    normalized = value.strip().lower()
+    if normalized in _DESCRIPTION_MODE_ALIASES:
+        return _DESCRIPTION_MODE_ALIASES[normalized]
+    logger.warning(
+        "Unknown DESCRIPTION_MODE=%r; falling back to %r (valid: frame_only, frame_and_clip, disabled)",
+        value,
+        default,
+    )
+    return default
+
+
 @dataclass(frozen=True)
 class Settings:
     detector_model: str
+    description_model: str
+    description_mode: DescriptionMode
     gemini_api_key: str | None
     use_vertex_ai: bool
     gcp_project: str | None
@@ -42,8 +82,13 @@ def get_settings() -> Settings:
     if not evidence_path.is_absolute():
         evidence_path = (_PROJECT_ROOT / evidence_path).resolve()
 
+    detector_model = os.getenv("DETECTOR_MODEL", "gemini-helium")
+    description_model = (os.getenv("DESCRIPTION_MODEL") or "").strip() or detector_model
+
     return Settings(
-        detector_model=os.getenv("DETECTOR_MODEL", "gemini-helium"),
+        detector_model=detector_model,
+        description_model=description_model,
+        description_mode=parse_description_mode(os.getenv("DESCRIPTION_MODE"), default="frame_only"),
         gemini_api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"),
         use_vertex_ai=_parse_bool(os.getenv("GOOGLE_GENAI_USE_VERTEXAI"), default=False),
         gcp_project=os.getenv("GOOGLE_CLOUD_PROJECT"),

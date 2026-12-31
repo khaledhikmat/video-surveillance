@@ -5,7 +5,10 @@ Graph topology:
         --("skip")-----> finish_clear_node
         --("analyze")--> parallel_detect_node
             --("clear")----> finish_clear_node
-            --("detected")--> extract_frame_node -> human_review_node (RequestInput pause)
+            --("detected")--> extract_frame_node
+                           --> describe_detection_node
+                           --> register_review_node
+                           --> human_review_node (RequestInput pause)
                 --("confirmed")--> dispatch_webhooks_node
                 --("dismissed")--> record_dismissal_node
 """
@@ -27,10 +30,13 @@ from google.adk.workflow import START, Workflow, node
 from google.genai import types
 
 from app.config import get_settings
+from app.describer import get_describer_callable
 from app.detectors import ParallelEarlyAbortDetectorNode
 from app.schemas import (
     ClearOrSkippedOutput,
+    DescribedEvidenceOutput,
     EvidenceCaptureOutput,
+    ExtractedEvidenceOutput,
     HumanReviewDecision,
     InferenceInput,
     ParallelDetectionOutput,
@@ -117,6 +123,7 @@ async def load_config_node(ctx: Context, node_input: Any) -> Event:
             tenant_id=parsed.tenant_id,
             camera_id=parsed.camera_id,
             camera_name=parsed.camera_name or parsed.camera_id,
+            camera_location=parsed.camera_location,
             appliance_id=parsed.appliance_id,
             clip_path=parsed.clip_path,
             clip_filename=clip_filename,
@@ -190,6 +197,7 @@ async def load_config_node(ctx: Context, node_input: Any) -> Event:
         tenant_id=parsed.tenant_id,
         camera_id=parsed.camera_id,
         camera_name=camera_cfg.camera_name or parsed.camera_name or parsed.camera_id,
+        camera_location=camera_cfg.camera_location or parsed.camera_location,
         appliance_id=parsed.appliance_id,
         clip_path=parsed.clip_path,
         clip_filename=clip_filename,
@@ -234,7 +242,7 @@ parallel_detect_node = ParallelEarlyAbortDetectorNode(name="parallel_detect_node
 
 @node(name="extract_frame_node")
 async def extract_frame_node(ctx: Context, node_input: Any) -> Event:
-    """Extracts the detected evidence JPEG frame via ffmpeg and registers pending detection."""
+    """Extracts the detected evidence JPEG frame via ffmpeg and uploads evidence artifacts."""
     det_out = (
         node_input
         if isinstance(node_input, ParallelDetectionOutput)
@@ -262,18 +270,126 @@ async def extract_frame_node(ctx: Context, node_input: Any) -> Event:
     await upload_evidence_file(frame_path, frame_filename, content_type="image/jpeg")
     await upload_evidence_file(Path(det_out.clip_path), clip_filename, content_type="video/mp4")
 
+    extracted = ExtractedEvidenceOutput(
+        detection_id=detection_id,
+        tenant_id=det_out.tenant_id,
+        camera_id=det_out.camera_id,
+        camera_name=det_out.camera_name,
+        camera_location=det_out.camera_location,
+        appliance_id=det_out.appliance_id,
+        clip_path=det_out.clip_path,
+        clip_filename=clip_filename,
+        frame_path=str(frame_path),
+        frame_url=frame_url,
+        clip_url=clip_url,
+        captured_at=det_out.captured_at,
+        aborted_early=det_out.aborted_early,
+        cancelled_detectors=det_out.cancelled_detectors,
+        detection=winning,
+    )
+    return Event(
+        output=extracted.model_dump(),
+        state={"extracted_evidence": extracted.model_dump()},
+    )
+
+
+@node(name="describe_detection_node")
+async def describe_detection_node(ctx: Context, node_input: Any) -> Event:
+    """Generates an operator-facing scene description using the JPEG frame or frame + clip.
+
+    Controlled by DESCRIPTION_MODE ('frame_only', 'frame_and_clip', or 'disabled').
+    Always fails open to the detector's original summary so a description error never
+    blocks a threat from reaching human review.
+    """
+    extracted = (
+        node_input
+        if isinstance(node_input, ExtractedEvidenceOutput)
+        else ExtractedEvidenceOutput.model_validate(node_input)
+    )
+    settings = get_settings()
+    mode = settings.description_mode
+    fallback_summary = extracted.detection.summary
+
+    if mode == "disabled":
+        described = DescribedEvidenceOutput(
+            **extracted.model_dump(),
+            description=fallback_summary,
+            description_mode="disabled",
+        )
+        return Event(
+            output=described.model_dump(),
+            state={"described_evidence": described.model_dump()},
+        )
+
+    try:
+        frame_file = Path(extracted.frame_path)
+        frame_bytes = frame_file.read_bytes() if frame_file.is_file() else b""
+        if not frame_bytes:
+            raise FileNotFoundError(f"Evidence frame missing or empty: {extracted.frame_path}")
+
+        mp4_bytes: bytes | None = None
+        if mode == "frame_and_clip":
+            clip_file = Path(extracted.clip_path)
+            if clip_file.is_file():
+                mp4_bytes = clip_file.read_bytes()
+            else:
+                logger.warning(
+                    "DESCRIPTION_MODE=frame_and_clip but clip missing at %s; describing frame only",
+                    extracted.clip_path,
+                )
+
+        describer_fn = get_describer_callable()
+        description_text = (await describer_fn(extracted, frame_bytes, mp4_bytes, mode)).strip()
+        if not description_text:
+            raise ValueError("Describer returned empty description")
+
+        described = DescribedEvidenceOutput(
+            **extracted.model_dump(),
+            description=description_text,
+            description_mode=mode,
+        )
+    except Exception as exc:
+        logger.exception(
+            "describe_detection_node failed for detection %s (mode=%s); falling back to detector summary: %s",
+            extracted.detection_id,
+            mode,
+            exc,
+        )
+        described = DescribedEvidenceOutput(
+            **extracted.model_dump(),
+            description=fallback_summary,
+            description_mode="fallback",
+        )
+
+    return Event(
+        output=described.model_dump(),
+        state={"described_evidence": described.model_dump()},
+    )
+
+
+@node(name="register_review_node")
+async def register_review_node(ctx: Context, node_input: Any) -> Event:
+    """Registers the pending_review detection (with frame and description) in configuration-backend."""
+    described = (
+        node_input
+        if isinstance(node_input, DescribedEvidenceOutput)
+        else DescribedEvidenceOutput.model_validate(node_input)
+    )
+    winning = described.detection
+    detection_id = described.detection_id
+
     adk_session_id = ctx.session.id if ctx.session else ""
     adk_invocation_id = ctx.invocation_id or ""
     interrupt_id = f"review_{detection_id}"
 
     registration_payload: dict[str, Any] = {
         "id": detection_id,
-        "tenant_id": det_out.tenant_id,
-        "camera_id": det_out.camera_id,
+        "tenant_id": described.tenant_id,
+        "camera_id": described.camera_id,
         "appliance_id": (
             None
-            if det_out.appliance_id in ("", "manual-upload")
-            else det_out.appliance_id
+            if described.appliance_id in ("", "manual-upload")
+            else described.appliance_id
         ),
         "detector_key": winning.detector_key,
         "confidence": winning.confidence,
@@ -281,8 +397,9 @@ async def extract_frame_node(ctx: Context, node_input: Any) -> Event:
         "bounding_box": winning.bounding_box,
         "bounding_box_json": winning.bounding_box,
         "summary": winning.summary,
-        "frame_url": frame_url,
-        "clip_url": clip_url,
+        "description": described.description,
+        "frame_url": described.frame_url,
+        "clip_url": described.clip_url,
         "adk_session_id": adk_session_id,
         "adk_invocation_id": adk_invocation_id,
         "interrupt_id": interrupt_id,
@@ -297,17 +414,20 @@ async def extract_frame_node(ctx: Context, node_input: Any) -> Event:
         interrupt_id=interrupt_id,
         adk_session_id=adk_session_id,
         adk_invocation_id=adk_invocation_id,
-        tenant_id=det_out.tenant_id,
-        camera_id=det_out.camera_id,
-        camera_name=det_out.camera_name,
-        appliance_id=det_out.appliance_id,
-        frame_path=str(frame_path),
-        frame_url=frame_url,
-        clip_url=clip_url,
-        captured_at=det_out.captured_at,
-        aborted_early=det_out.aborted_early,
-        cancelled_detectors=det_out.cancelled_detectors,
+        tenant_id=described.tenant_id,
+        camera_id=described.camera_id,
+        camera_name=described.camera_name,
+        camera_location=described.camera_location,
+        appliance_id=described.appliance_id,
+        frame_path=described.frame_path,
+        frame_url=described.frame_url,
+        clip_url=described.clip_url,
+        captured_at=described.captured_at,
+        aborted_early=described.aborted_early,
+        cancelled_detectors=described.cancelled_detectors,
         detection=winning,
+        description=described.description,
+        description_mode=described.description_mode,
     )
     return Event(
         output=evidence.model_dump(),
@@ -375,6 +495,7 @@ async def dispatch_webhooks_node(ctx: Context, node_input: Any) -> Event:
         confidence=ev.detection.confidence,
         timestamp_sec=ev.detection.timestamp_sec,
         summary=ev.detection.summary,
+        description=ev.description,
         frame_url=ev.frame_url,
         clip_url=ev.clip_url,
         reviewed_by=reviewed.decision.reviewer,
@@ -432,7 +553,9 @@ def build_video_detection_workflow(
                     "detected": extract_frame_node,
                 },
             ),
-            (extract_frame_node, human_review_node),
+            (extract_frame_node, describe_detection_node),
+            (describe_detection_node, register_review_node),
+            (register_review_node, human_review_node),
             (
                 human_review_node,
                 {

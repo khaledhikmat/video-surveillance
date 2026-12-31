@@ -50,4 +50,6 @@ export SECRET_DB_PASSWORD="${SECRET_DB_PASSWORD:-vs-db-password}"
 
 # Inference model settings
 export DETECTOR_MODEL="${DETECTOR_MODEL:-gemini-helium}"
+export DESCRIPTION_MODE="${DESCRIPTION_MODE:-frame_only}" # frame_only | frame_and_clip | disabled
+export DESCRIPTION_MODEL="${DESCRIPTION_MODEL:-}"
 export MOCK_INFERENCE="${MOCK_INFERENCE:-false}"

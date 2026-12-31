@@ -551,15 +551,34 @@ export const ReviewsPage: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* AI Summary Reasoning */}
-                  <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5">
-                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                      AI Reasoning Summary
-                    </div>
-                    <p className="mt-1 text-sm leading-relaxed text-slate-200">
-                      {selectedPending.summary ||
-                        'No detailed reasoning text provided by detector.'}
-                    </p>
+                  {/* AI Scene Description & Detector Summary */}
+                  <div className="space-y-2.5">
+                    {selectedPending.description && (
+                      <div className="rounded-lg border border-indigo-500/30 bg-indigo-950/25 p-3.5">
+                        <div className="text-[11px] font-semibold uppercase tracking-wider text-indigo-300">
+                          Scene Description
+                        </div>
+                        <p className="mt-1 whitespace-pre-line text-sm leading-relaxed text-slate-100">
+                          {selectedPending.description}
+                        </p>
+                      </div>
+                    )}
+
+                    {(!selectedPending.description ||
+                      (selectedPending.summary &&
+                        selectedPending.summary.trim() !== selectedPending.description.trim())) && (
+                      <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5">
+                        <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                          {selectedPending.description
+                            ? 'Initial Detector Summary'
+                            : 'AI Reasoning Summary'}
+                        </div>
+                        <p className="mt-1 text-sm leading-relaxed text-slate-200">
+                          {selectedPending.summary ||
+                            'No detailed reasoning text provided by detector.'}
+                        </p>
+                      </div>
+                    )}
                   </div>
 
                   {/* Reviewer Controls */}
@@ -799,9 +818,16 @@ export const ReviewsPage: React.FC = () => {
                                         className="max-h-36 w-full rounded border border-slate-800 bg-black object-contain"
                                       />
                                     )}
-                                    <p className="text-xs text-slate-300">
-                                      {det.summary || 'No summary recorded.'}
+                                    <p className="whitespace-pre-line text-xs text-slate-200">
+                                      {det.description || det.summary || 'No summary recorded.'}
                                     </p>
+                                    {det.description &&
+                                      det.summary &&
+                                      det.summary.trim() !== det.description.trim() && (
+                                        <p className="border-t border-slate-800 pt-1.5 text-[11px] text-slate-400">
+                                          Detector note: {det.summary}
+                                        </p>
+                                      )}
                                     {det.clip_url && (
                                       <video
                                         src={resolveMediaUrl(det.clip_url) || undefined}

@@ -244,7 +244,12 @@ async def infer_clip(
                                 pending_evidence = EvidenceCaptureOutput.model_validate(payload)
 
             if isinstance(event.output, dict):
-                if "detection_id" in event.output and "frame_url" in event.output and "detection" in event.output:
+                if (
+                    "detection_id" in event.output
+                    and "interrupt_id" in event.output
+                    and "frame_url" in event.output
+                    and "detection" in event.output
+                ):
                     pending_evidence = EvidenceCaptureOutput.model_validate(event.output)
                 elif event.output.get("status") in {"clear", "skipped"}:
                     clear_or_skipped = ClearOrSkippedOutput.model_validate(event.output)
@@ -264,6 +269,8 @@ async def infer_clip(
             frame_url=pending_evidence.frame_url,
             clip_url=pending_evidence.clip_url,
             summary=pending_evidence.detection.summary,
+            description=pending_evidence.description or None,
+            description_mode=pending_evidence.description_mode,
             adk_session_id=adk_session_id,
             adk_invocation_id=paused_invocation_id or pending_evidence.adk_invocation_id,
             interrupt_id=paused_interrupt_id,

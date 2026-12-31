@@ -139,7 +139,13 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         max_size=settings.infer_queue_max_size,
         worker_count=settings.infer_workers,
     )
-    await job_queue.start()
+    if settings.infer_queue_backend == "memory":
+        await job_queue.start()
+    else:
+        logger.info(
+            "Using external async queue backend (%s); skipping in-memory worker pool startup",
+            settings.infer_queue_backend,
+        )
     fastapi_app.state.job_queue = job_queue
 
     await attach_a2a_routes(

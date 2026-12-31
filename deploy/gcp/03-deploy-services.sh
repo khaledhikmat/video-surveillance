@@ -100,7 +100,11 @@ fi
 INFERENCE_URL="$(get_service_url "${SVC_INFERENCE}")"
 if should_deploy "inference"; then
   build_image "inference-backend" "${REPO_ROOT}/inference-backend"
-  echo "==> Deploying ${SVC_INFERENCE}..."
+  echo "==> Deploying ${SVC_INFERENCE} (queue_backend=${INFER_QUEUE_BACKEND})..."
+  CPU_THROTTLING_FLAG="--cpu-throttling"
+  if [ "${INFER_QUEUE_BACKEND}" = "memory" ]; then
+    CPU_THROTTLING_FLAG="--no-cpu-throttling"
+  fi
   gcloud run deploy "${SVC_INFERENCE}" \
     --image="${AR_REGISTRY}/inference-backend:${IMAGE_TAG}" \
     --region="${REGION}" \
@@ -108,7 +112,7 @@ if should_deploy "inference"; then
     --service-account="${SA_INFERENCE}" \
     --add-cloudsql-instances="${CLOUDSQL_CONN}" \
     --allow-unauthenticated \
-    --no-cpu-throttling \
+    "${CPU_THROTTLING_FLAG}" \
     --port=8080 \
     --memory=1Gi \
     --cpu=1 \

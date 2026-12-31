@@ -3,15 +3,16 @@ services:
     build:
       context: ./configuration-backend
     ports:
-      - "8001:8001"
+      - "${CONFIG_PORT:-8011}:8001"
     environment:
-      DATABASE_URL: sqlite:////data/config.db
+      DATABASE_URL: sqlite:////app/data/config.db
       INTERNAL_SERVICE_API_KEY: ${INTERNAL_SERVICE_API_KEY:-dev-internal-key}
       INFERENCE_BACKEND_URL: http://inference-backend:8000
       SEED_DEMO_DATA: "true"
+      DEMO_WEBHOOK_URL: http://mock-webhook:8090/webhook
       APPLIANCE_TIMEOUT_SEC: "30"
     volumes:
-      - config_data:/data
+      - config_data:/app/data
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
       interval: 10s
@@ -22,7 +23,7 @@ services:
     build:
       context: ./inference-backend
     ports:
-      - "8000:8000"
+      - "${INFERENCE_PORT:-8000}:8000"
     environment:
       PORT: "8000"
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
@@ -30,12 +31,12 @@ services:
       MOCK_INFERENCE: ${MOCK_INFERENCE:-false}
       INTERNAL_SERVICE_API_KEY: ${INTERNAL_SERVICE_API_KEY:-dev-internal-key}
       CONFIG_BACKEND_URL: http://configuration-backend:8001
-      PUBLIC_BASE_URL: http://localhost:8000
-      EVIDENCE_DIR: /data/evidence
-      SESSION_SERVICE_URI: sqlite+aiosqlite:////data/adk_sessions.db
+      PUBLIC_BASE_URL: http://localhost:${INFERENCE_PORT:-8000}
+      EVIDENCE_DIR: /code/data/evidence
+      SESSION_SERVICE_URI: sqlite+aiosqlite:////code/data/adk_sessions.db
       OTEL_TO_CLOUD: "false"
     volumes:
-      - inference_data:/data
+      - inference_data:/code/data
     depends_on:
       configuration-backend:
         condition: service_healthy
@@ -46,7 +47,7 @@ services:
       args:
         VITE_API_KEY: ${INTERNAL_SERVICE_API_KEY:-dev-internal-key}
     ports:
-      - "5173:80"
+      - "${FRONTEND_PORT:-5173}:80"
     depends_on:
       - configuration-backend
       - inference-backend
@@ -55,22 +56,23 @@ services:
     build:
       context: ./mock-webhook
     ports:
-      - "8090:8090"
+      - "${WEBHOOK_PORT:-8090}:8090"
     environment:
       PORT: "8090"
+      WEBHOOK_SECRET: acme-webhook-secret
 
   # Optional RTSP broker + simulated moving camera for local E2E testing
   mediamtx:
     image: bluenviron/mediamtx:latest
     ports:
-      - "8554:8554"
+      - "${RTSP_PORT:-8554}:8554"
 
   sim-camera:
     build:
       context: ./appliance
     entrypoint: ["/usr/local/bin/sim-camera"]
     command:
-      - "-mode=moving"
+      - "-mode=${SIM_CAMERA_MODE:-static}"
       - "-rtsp-url=rtsp://mediamtx:8554/lobby-cam-1"
       - "-write-discovery-file=/shared/discovery.json"
       - "-camera-name=Simulated Lobby Cam"

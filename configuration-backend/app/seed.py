@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -121,10 +123,13 @@ def seed_database(db: Session, *, seed_demo_data: bool = True) -> None:
             db.add(demo_tenant)
             db.flush()
 
+        demo_webhook_url = os.getenv(
+            "DEMO_WEBHOOK_URL", "http://localhost:8090/webhook"
+        )
         existing_webhook = db.execute(
             select(Webhook).where(
                 Webhook.tenant_id == demo_tenant.id,
-                Webhook.url == "http://localhost:8090/webhook",
+                Webhook.id == "webhook-acme-local",
             )
         ).scalar_one_or_none()
         if existing_webhook is None:
@@ -133,12 +138,14 @@ def seed_database(db: Session, *, seed_demo_data: bool = True) -> None:
                     id="webhook-acme-local",
                     tenant_id=demo_tenant.id,
                     name="Local Mock Security Webhook",
-                    url="http://localhost:8090/webhook",
+                    url=demo_webhook_url,
                     secret="acme-webhook-secret",
                     detector_keys=[],
                     headers_json={},
                     enabled=True,
                 )
             )
+        elif existing_webhook.url != demo_webhook_url and os.getenv("DEMO_WEBHOOK_URL"):
+            existing_webhook.url = demo_webhook_url
 
     db.commit()

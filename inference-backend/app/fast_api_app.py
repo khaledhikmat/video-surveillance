@@ -29,7 +29,7 @@ from typing import Any
 
 from a2a.server.tasks import InMemoryTaskStore
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from google.adk.cli.fast_api import get_fast_api_app
 from google.adk.runners import Runner
@@ -224,29 +224,35 @@ async def infer_clip(
     clear_or_skipped: ClearOrSkippedOutput | None = None
     last_error: str | None = None
 
-    async for event in runner.run_async(
-        user_id=ADK_USER_ID,
-        session_id=adk_session_id,
-        new_message=user_msg,
-    ):
-        if event.error_message:
-            last_error = f"{event.error_code or 'ERROR'}: {event.error_message}"
+    try:
+        async for event in runner.run_async(
+            user_id=ADK_USER_ID,
+            session_id=adk_session_id,
+            new_message=user_msg,
+        ):
+            if event.error_message:
+                last_error = f"{event.error_code or 'ERROR'}: {event.error_message}"
 
-        if event.long_running_tool_ids:
-            paused_invocation_id = event.invocation_id
-            paused_interrupt_id = next(iter(event.long_running_tool_ids))
-            if event.content and event.content.parts:
-                for part in event.content.parts:
-                    if part.function_call and part.function_call.args:
-                        payload = part.function_call.args.get("payload")
-                        if isinstance(payload, dict):
-                            pending_evidence = EvidenceCaptureOutput.model_validate(payload)
+            if event.long_running_tool_ids:
+                paused_invocation_id = event.invocation_id
+                paused_interrupt_id = next(iter(event.long_running_tool_ids))
+                if event.content and event.content.parts:
+                    for part in event.content.parts:
+                        if part.function_call and part.function_call.args:
+                            payload = part.function_call.args.get("payload")
+                            if isinstance(payload, dict):
+                                pending_evidence = EvidenceCaptureOutput.model_validate(payload)
 
-        if isinstance(event.output, dict):
-            if "detection_id" in event.output and "frame_url" in event.output and "detection" in event.output:
-                pending_evidence = EvidenceCaptureOutput.model_validate(event.output)
-            elif event.output.get("status") in {"clear", "skipped"}:
-                clear_or_skipped = ClearOrSkippedOutput.model_validate(event.output)
+            if isinstance(event.output, dict):
+                if "detection_id" in event.output and "frame_url" in event.output and "detection" in event.output:
+                    pending_evidence = EvidenceCaptureOutput.model_validate(event.output)
+                elif event.output.get("status") in {"clear", "skipped"}:
+                    clear_or_skipped = ClearOrSkippedOutput.model_validate(event.output)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Workflow execution failed for camera=%s", camera_id)
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     if paused_interrupt_id and pending_evidence is not None:
         return InferResponse(
@@ -264,13 +270,19 @@ async def infer_clip(
         )
 
     if last_error and clear_or_skipped is None:
-        raise HTTPException(status_code=500, detail=f"Workflow execution error: {last_error}")
+        raise HTTPException(status_code=502, detail=f"Workflow execution error: {last_error}")
 
     if clear_or_skipped is not None:
+        clear_summary = " | ".join(
+            f"{r.detector_key} ({r.confidence:.0%}): {r.summary}"
+            for r in clear_or_skipped.all_results
+            if r.summary
+        ) or None
         return InferResponse(
             status=clear_or_skipped.status,
             aborted_early=clear_or_skipped.aborted_early,
             clip_url=f"/api/v1/evidence/{clip_filename}",
+            summary=clear_summary,
             reason=clear_or_skipped.reason,
             adk_session_id=adk_session_id,
         )
@@ -382,20 +394,34 @@ async def submit_review_decision(
 
 
 @app.get("/api/v1/evidence/{filename}")
-async def get_evidence_file(filename: str) -> FileResponse:
-    """Safely serves stored JPEG frames and MP4 clips from EVIDENCE_DIR."""
+async def get_evidence_file(filename: str) -> Response:
+    """Safely serves stored JPEG frames and MP4 clips from local EVIDENCE_DIR or GCS EVIDENCE_BUCKET."""
     if not filename or ".." in filename or "/" in filename or "\\" in filename:
         raise HTTPException(status_code=400, detail="Invalid evidence filename")
     if not _SAFE_FILENAME_RE.match(filename):
         raise HTTPException(status_code=400, detail="Invalid evidence filename")
 
-    evidence_root = get_settings().evidence_dir.resolve()
+    settings = get_settings()
+    evidence_root = settings.evidence_dir.resolve()
     target = (evidence_root / filename).resolve()
-    if not target.is_relative_to(evidence_root) or not target.is_file():
-        raise HTTPException(status_code=404, detail="Evidence file not found")
+    if target.is_relative_to(evidence_root) and target.is_file():
+        media_type, _ = mimetypes.guess_type(str(target))
+        return FileResponse(path=str(target), media_type=media_type or "application/octet-stream")
 
-    media_type, _ = mimetypes.guess_type(str(target))
-    return FileResponse(path=str(target), media_type=media_type or "application/octet-stream")
+    if settings.evidence_bucket:
+        from app.tools import download_evidence_bytes
+
+        gcs_result = await download_evidence_bytes(filename)
+        if gcs_result is not None:
+            data, gcs_ctype = gcs_result
+            guessed, _ = mimetypes.guess_type(filename)
+            return Response(
+                content=data,
+                media_type=guessed or gcs_ctype or "application/octet-stream",
+                headers={"Cache-Control": "private, max-age=3600"},
+            )
+
+    raise HTTPException(status_code=404, detail="Evidence file not found")
 
 
 if __name__ == "__main__":

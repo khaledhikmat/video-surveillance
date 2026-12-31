@@ -75,6 +75,26 @@ def get_session_service():
             base_dir=_AGENT_DIR, session_service_uri=uri
         )
 
+    # Cloud SQL PostgreSQL via Unix socket (Cloud Run --add-cloudsql-instances)
+    if instance_conn := os.environ.get("CLOUDSQL_INSTANCE_CONNECTION_NAME"):
+        from urllib.parse import quote_plus
+
+        db_user = quote_plus(os.environ.get("DB_USER", "video_app"))
+        db_pass = quote_plus(os.environ.get("DB_PASSWORD", ""))
+        db_name = os.environ.get("SESSION_DB_NAME", "adk_sessions")
+        pg_uri = (
+            f"postgresql+asyncpg://{db_user}:{db_pass}@/{db_name}"
+            f"?host=/cloudsql/{instance_conn}"
+        )
+        logger.info(
+            "Using Cloud SQL PostgreSQL session store (instance=%s, db=%s)",
+            instance_conn,
+            db_name,
+        )
+        return create_session_service_from_options(
+            base_dir=_AGENT_DIR, session_service_uri=pg_uri
+        )
+
     if agent_engine_id := os.environ.get("GOOGLE_CLOUD_AGENT_ENGINE_ID"):
         from google.adk.sessions.vertex_ai_session_service import VertexAiSessionService
 

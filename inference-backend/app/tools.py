@@ -154,6 +154,65 @@ async def extract_evidence_frame(
     return output_path
 
 
+_gcs_client: Any | None = None
+
+
+def _get_gcs_client() -> Any:
+    global _gcs_client
+    if _gcs_client is None:
+        from google.cloud import storage
+
+        _gcs_client = storage.Client()
+    return _gcs_client
+
+
+async def upload_evidence_file(
+    local_path: Path,
+    filename: str,
+    content_type: str | None = None,
+) -> None:
+    """Uploads an evidence frame or clip to GCS when EVIDENCE_BUCKET is configured."""
+    settings = get_settings()
+    if not settings.evidence_bucket or not local_path.is_file():
+        return
+
+    blob_name = f"{settings.evidence_gcs_prefix}/{filename}"
+
+    def _upload() -> None:
+        client = _get_gcs_client()
+        bucket = client.bucket(settings.evidence_bucket)
+        blob = bucket.blob(blob_name)
+        blob.upload_from_filename(str(local_path), content_type=content_type)
+
+    await asyncio.to_thread(_upload)
+    logger.info(
+        "Uploaded evidence artifact to gs://%s/%s",
+        settings.evidence_bucket,
+        blob_name,
+    )
+
+
+async def download_evidence_bytes(filename: str) -> tuple[bytes, str] | None:
+    """Downloads an evidence file from GCS when EVIDENCE_BUCKET is configured."""
+    settings = get_settings()
+    if not settings.evidence_bucket:
+        return None
+
+    blob_name = f"{settings.evidence_gcs_prefix}/{filename}"
+
+    def _download() -> tuple[bytes, str] | None:
+        client = _get_gcs_client()
+        bucket = client.bucket(settings.evidence_bucket)
+        blob = bucket.blob(blob_name)
+        if not blob.exists():
+            return None
+        data = blob.download_as_bytes()
+        ctype = blob.content_type or "application/octet-stream"
+        return data, ctype
+
+    return await asyncio.to_thread(_download)
+
+
 async def register_pending_detection(payload: dict[str, Any]) -> dict[str, Any]:
     """Registers a pending_review detection event with configuration-backend."""
     settings = get_settings()

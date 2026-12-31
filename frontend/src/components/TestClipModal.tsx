@@ -34,16 +34,21 @@ export const TestClipModal: React.FC<TestClipModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<InferResponse | null>(null);
 
+  // Reset form state only when the modal transitions from closed -> open
   useEffect(() => {
     if (open) {
       setError(null);
       setResult(null);
       setFile(null);
-      if (cameras.length > 0 && !cameras.some((c) => c.id === cameraId)) {
-        setCameraId(cameras[0].id);
-      }
     }
-  }, [open, cameras, cameraId]);
+  }, [open]);
+
+  // Keep cameraId valid when cameras load or refresh without clearing inference results
+  useEffect(() => {
+    if (cameras.length > 0 && !cameras.some((c) => c.id === cameraId)) {
+      setCameraId(cameras[0].id);
+    }
+  }, [cameras, cameraId]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

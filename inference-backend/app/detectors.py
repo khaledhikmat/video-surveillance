@@ -61,6 +61,11 @@ def _get_genai_client() -> genai.Client:
             location=settings.gcp_location,
         )
     else:
+        if not settings.gemini_api_key:
+            raise RuntimeError(
+                "GEMINI_API_KEY is not set in inference-backend. "
+                "Export GEMINI_API_KEY before starting Docker Compose, or set MOCK_INFERENCE=true."
+            )
         _genai_client = genai.Client(api_key=settings.gemini_api_key)
     return _genai_client
 
@@ -137,20 +142,40 @@ async def analyze_clip_with_gemini(
     if settings.mock_inference:
         return await analyze_clip_mock(spec, mp4_bytes, context)
 
+    if len(mp4_bytes) > 19 * 1024 * 1024:
+        raise ValueError(
+            f"Clip is {len(mp4_bytes) / (1024 * 1024):.1f} MB, exceeding the 19 MB inline Gemini limit. "
+            "Upload a shorter ~5-second MP4 clip."
+        )
+
     client = _get_genai_client()
     prompt = _build_detector_prompt(spec, context)
+    logger.info(
+        "Running Gemini detector=%s model=%s clip=%s bytes=%d",
+        spec.key,
+        settings.detector_model,
+        context.clip_filename or context.clip_path,
+        len(mp4_bytes),
+    )
 
-    response = await client.aio.models.generate_content(
-        model=settings.detector_model,
-        contents=[
-            types.Part.from_bytes(data=mp4_bytes, mime_type="video/mp4"),
-            prompt,
-        ],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=DetectorResult,
-            temperature=0.1,
+    gen_config = types.GenerateContentConfig(
+        response_mime_type="application/json",
+        response_schema=DetectorResult,
+        temperature=0.1,
+        thinking_config=types.ThinkingConfig(thinking_level="low"),
+        http_options=types.HttpOptions(timeout=45_000),
+    )
+
+    response = await asyncio.wait_for(
+        client.aio.models.generate_content(
+            model=settings.detector_model,
+            contents=[
+                types.Part.from_bytes(data=mp4_bytes, mime_type="video/mp4"),
+                prompt,
+            ],
+            config=gen_config,
         ),
+        timeout=50.0,
     )
 
     if getattr(response, "parsed", None) is not None:
@@ -235,6 +260,7 @@ class ParallelEarlyAbortDetectorNode(Node):
         pending: set[asyncio.Task[DetectorResult]] = set(task_to_spec.keys())
 
         all_results: list[DetectorResult] = []
+        detector_errors: list[str] = []
         winning_detection: DetectorResult | None = None
         cancelled_detectors: list[str] = []
         aborted_early = False
@@ -254,6 +280,7 @@ class ParallelEarlyAbortDetectorNode(Node):
                         continue
                     except Exception as exc:
                         logger.exception("Detector %s failed: %s", spec.key, exc)
+                        detector_errors.append(f"{spec.key}: {exc}")
                         result = DetectorResult(
                             detector_key=spec.key,
                             detected=False,
@@ -284,6 +311,9 @@ class ParallelEarlyAbortDetectorNode(Node):
                 for p_task in pending:
                     p_task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
+
+        if winning_detection is None and len(detector_errors) == len(detectors):
+            raise RuntimeError(f"All detectors failed: {'; '.join(detector_errors)}")
 
         output = ParallelDetectionOutput(
             triggered=winning_detection is not None,

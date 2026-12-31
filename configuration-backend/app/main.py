@@ -26,7 +26,7 @@ from app.services.notifier import NotifierService
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
-    engine = create_db_engine(cfg.database_url)
+    engine = create_db_engine(cfg.resolved_database_url)
     session_factory = create_session_factory(engine)
     notifier = NotifierService(cfg)
 

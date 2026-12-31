@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import Engine, create_engine, event
+from sqlalchemy.engine import URL
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -26,18 +27,28 @@ def _ensure_sqlite_dir(database_url: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
 
 
-def create_db_engine(database_url: str) -> Engine:
-    """Create a SQLAlchemy engine configured for SQLite WAL mode and foreign keys."""
-    _ensure_sqlite_dir(database_url)
+def create_db_engine(database_url: str | URL) -> Engine:
+    """Create a SQLAlchemy engine configured for SQLite (WAL/FK) or PostgreSQL (pooled)."""
+    is_sqlite = (
+        database_url.startswith("sqlite")
+        if isinstance(database_url, str)
+        else database_url.drivername.startswith("sqlite")
+    )
     kwargs: dict[str, Any] = {"future": True}
-    if database_url.startswith("sqlite"):
+    if is_sqlite:
+        url_str = str(database_url)
+        _ensure_sqlite_dir(url_str)
         kwargs["connect_args"] = {"check_same_thread": False}
-        if database_url.endswith(":memory:"):
+        if url_str.endswith(":memory:"):
             kwargs["poolclass"] = StaticPool
+    else:
+        kwargs["pool_pre_ping"] = True
+        kwargs["pool_size"] = 5
+        kwargs["max_overflow"] = 10
 
     engine = create_engine(database_url, **kwargs)
 
-    if database_url.startswith("sqlite"):
+    if is_sqlite:
 
         @event.listens_for(engine, "connect")
         def _set_sqlite_pragmas(dbapi_connection: Any, _connection_record: Any) -> None:

@@ -25,6 +25,8 @@ class Settings:
     config_backend_url: str
     internal_service_api_key: str
     evidence_dir: Path
+    evidence_bucket: str | None
+    evidence_gcs_prefix: str
     public_base_url: str
     mock_inference: bool
     mock_trigger_detector: str | None
@@ -49,6 +51,8 @@ def get_settings() -> Settings:
         config_backend_url=os.getenv("CONFIG_BACKEND_URL", "http://localhost:8001").rstrip("/"),
         internal_service_api_key=os.getenv("INTERNAL_SERVICE_API_KEY", "dev-internal-key"),
         evidence_dir=evidence_path,
+        evidence_bucket=os.getenv("EVIDENCE_BUCKET") or None,
+        evidence_gcs_prefix=(os.getenv("EVIDENCE_GCS_PREFIX", "evidence").strip("/") or "evidence"),
         public_base_url=os.getenv("PUBLIC_BASE_URL", "http://localhost:8000").rstrip("/"),
         mock_inference=_parse_bool(os.getenv("MOCK_INFERENCE"), default=False),
         mock_trigger_detector=os.getenv("MOCK_TRIGGER_DETECTOR") or None,

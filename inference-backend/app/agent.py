@@ -43,6 +43,7 @@ from app.tools import (
     extract_evidence_frame,
     fetch_camera_inference_config,
     register_pending_detection,
+    upload_evidence_file,
 )
 
 logger = logging.getLogger(__name__)
@@ -256,6 +257,10 @@ async def extract_frame_node(ctx: Context, node_input: Any) -> Event:
     frame_url = f"/api/v1/evidence/{frame_filename}"
     clip_filename = det_out.clip_filename or Path(det_out.clip_path).name
     clip_url = f"/api/v1/evidence/{clip_filename}"
+
+    # Persist detected evidence to GCS when EVIDENCE_BUCKET is configured (Cloud Run)
+    await upload_evidence_file(frame_path, frame_filename, content_type="image/jpeg")
+    await upload_evidence_file(Path(det_out.clip_path), clip_filename, content_type="video/mp4")
 
     adk_session_id = ctx.session.id if ctx.session else ""
     adk_invocation_id = ctx.invocation_id or ""

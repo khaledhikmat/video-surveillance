@@ -12,8 +12,17 @@ RUN npm run build
 
 # Stage 2: Serve static assets with nginx and reverse proxy API routes
 FROM nginx:1.27-alpine AS runtime
-COPY nginx.conf /etc/nginx/conf.d/default.conf
+
+ENV PORT=80 \
+    CONFIG_BACKEND_URL=http://configuration-backend:8001 \
+    INFERENCE_BACKEND_URL=http://inference-backend:8000 \
+    PROXY_API_KEY=""
+
+COPY nginx.conf.template /etc/nginx/nginx.conf.template
+COPY docker-entrypoint.d/10-render-nginx.sh /docker-entrypoint.d/10-render-nginx.sh
+RUN chmod +x /docker-entrypoint.d/10-render-nginx.sh
+
 COPY --from=builder /app/dist /usr/share/nginx/html
 
-EXPOSE 80
+EXPOSE 80 8080
 CMD ["nginx", "-g", "daemon off;"]

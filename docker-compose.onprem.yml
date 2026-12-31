@@ -1,0 +1,66 @@
+# On-premises stack (runs on your Mac / local edge host) pointing outbound over HTTPS
+# to your GCP Cloud Run configuration-backend and inference-backend services.
+#
+# Usage:
+#   cp .env.onprem.example .env.onprem   # fill in Cloud Run URLs
+#   docker compose -f docker-compose.onprem.yml --env-file .env.onprem up --build
+
+services:
+  mediamtx:
+    image: bluenviron/mediamtx:latest
+    ports:
+      - "${RTSP_PORT:-8554}:8554"
+
+  sim-camera:
+    build:
+      context: ./appliance
+    entrypoint: ["/usr/local/bin/sim-camera"]
+    command:
+      - "-mode=${SIM_CAMERA_MODE:-static}"
+      - "-rtsp-url=rtsp://mediamtx:8554/lobby-cam-1"
+      - "-write-discovery-file=/shared/discovery.json"
+      - "-camera-name=${SIM_CAMERA_NAME:-Mac Simulated Lobby Cam}"
+      - "-location=${SIM_CAMERA_LOCATION:-Local Mac On-Prem}"
+    volumes:
+      - onprem_discovery:/shared
+    depends_on:
+      - mediamtx
+
+  appliance-manager:
+    build:
+      context: ./appliance
+    environment:
+      TENANT_ID: ${TENANT_ID:-tenant-acme}
+      APPLIANCE_ID: ${MANAGER_APPLIANCE_ID:-app-mac-manager-1}
+      APPLIANCE_NAME: ${MANAGER_APPLIANCE_NAME:-Mac On-Prem Manager}
+      APPLIANCE_ROLE: manager
+      CONFIG_BACKEND_URL: ${CONFIG_BACKEND_URL:?Set CONFIG_BACKEND_URL in .env.onprem}
+      INFERENCE_BACKEND_URL: ${INFERENCE_BACKEND_URL:?Set INFERENCE_BACKEND_URL in .env.onprem}
+      API_KEY: ${API_KEY:-acme-dev-api-key}
+      RECONCILE_INTERVAL: 10s
+      HEARTBEAT_INTERVAL: 10s
+      DISCOVERY_FILE: /shared/discovery.json
+    volumes:
+      - onprem_discovery:/shared
+
+  appliance-worker-1:
+    build:
+      context: ./appliance
+    environment:
+      TENANT_ID: ${TENANT_ID:-tenant-acme}
+      APPLIANCE_ID: ${WORKER_APPLIANCE_ID:-app-mac-worker-1}
+      APPLIANCE_NAME: ${WORKER_APPLIANCE_NAME:-Mac On-Prem Worker 1}
+      APPLIANCE_ROLE: worker
+      MAX_CAMERAS: "${MAX_CAMERAS:-40}"
+      CONFIG_BACKEND_URL: ${CONFIG_BACKEND_URL:?Set CONFIG_BACKEND_URL in .env.onprem}
+      INFERENCE_BACKEND_URL: ${INFERENCE_BACKEND_URL:?Set INFERENCE_BACKEND_URL in .env.onprem}
+      API_KEY: ${API_KEY:-acme-dev-api-key}
+      POLL_INTERVAL: 5s
+      HEARTBEAT_INTERVAL: 10s
+      SEGMENT_DURATION: 5s
+      STALL_TIMEOUT: 15s
+    depends_on:
+      - mediamtx
+
+volumes:
+  onprem_discovery:

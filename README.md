@@ -310,6 +310,109 @@ cd frontend && npx tsc --noEmit && npm run build
 python3 scripts/e2e_smoke.py
 ```
 
+### Submitting CURL commands
+
+```bash
+export INF_URL="$(gcloud run services describe video-surveillance-inference --region=us-central1 --project=adk-agents-518720 --format='value(status.url)')"
+export CFG_URL="$(gcloud run services describe video-surveillance-config --region=us-central1 --project=adk-agents-518720 --format='value(status.url)')"
+export TENANT_ID="tenant-acme"
+export API_KEY="acme-dev-api-key"
+export CLIP="/path/to/your-5sec-clip.mp4"
+
+# Grab an existing camera ID in tenant-acme (list them first)
+curl -s "$CFG_URL/api/v1/tenants/$TENANT_ID/cameras" \
+  -H "X-API-Key: $API_KEY" | python3 -m json.tool
+
+# Pick one ID from above (or create a test camera below):
+export CAMERA_ID="<paste-camera-id>"
+
+#If you don't have a camera yet, create one with all 3 detectors attached:
+export CAMERA_ID="$(curl -s -X POST "$CFG_URL/api/v1/tenants/$TENANT_ID/cameras" \
+  -H "X-API-Key: $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Curl Test Cam","location":"Lab","rtsp_url":"rtsp://test/curl","detector_keys":["firearm","fire","crowd"]}' \
+  | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')"
+echo "CAMERA_ID=$CAMERA_ID"
+
+# 1. Check Live Inference Configuration (GET /api/v1/health)
+curl -s "$INF_URL/api/v1/health" | python3 -m json.tool
+
+# 2. HTTP-to-API — Synchronous (200 OK, immediate result)
+curl -i -X POST "$INF_URL/api/v1/infer?mode=sync" \
+  -H "X-API-Key: $API_KEY" \
+  -F "tenant_id=$TENANT_ID" \
+  -F "camera_id=$CAMERA_ID" \
+  -F "appliance_id=manual-upload" \
+  -F "file=@$CLIP;type=video/mp4"
+
+#3. HTTP-to-API — Fire-and-Forget Async (202 Accepted → Cloud Tasks)
+curl -i -X POST "$INF_URL/api/v1/infer?mode=async" \
+  -H "X-API-Key: $API_KEY" \
+  -F "tenant_id=$TENANT_ID" \
+  -F "camera_id=$CAMERA_ID" \
+  -F "appliance_id=manual-upload" \
+  -F "file=@$CLIP;type=video/mp4"
+
+#(Should return HTTP/2 202 immediately with job_id, then Cloud Tasks dispatches to /api/v1/infer/worker in the background.)
+
+#4. Cloud Bucket Signed Upload Flow (UPLOAD_MODE=gcs_signed_url)
+# Step 4a: Mint a short-lived V4 GCS signed PUT URL
+SIGN_JSON="$(curl -s -X POST "$INF_URL/api/v1/uploads/sign" \
+  -H "X-API-Key: $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d "{\"tenant_id\":\"$TENANT_ID\",\"camera_id\":\"$CAMERA_ID\",\"appliance_id\":\"manual-upload\",\"filename\":\"$(basename "$CLIP")\",\"content_type\":\"video/mp4\"}")"
+
+echo "$SIGN_JSON" | python3 -m json.tool
+
+export UPLOAD_URL="$(echo "$SIGN_JSON" | python3 -c 'import sys,json; print(json.load(sys.stdin)["upload_url"])')"
+export GCS_URI="$(echo "$SIGN_JSON" | python3 -c 'import sys,json; print(json.load(sys.stdin)["gcs_uri"])')"
+
+# Step 4b: Stream the MP4 directly to GCS (note: NO X-API-Key header; Content-Type must match video/mp4)
+curl -i -X PUT "$UPLOAD_URL" \
+  -H "Content-Type: video/mp4" \
+  --data-binary "@$CLIP"
+
+# Step 4c: Trigger inference on the gs:// URI (change "async" to "sync" for immediate 200 OK)
+curl -i -X POST "$INF_URL/api/v1/infer/uri" \
+  -H "X-API-Key: $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d "{\"tenant_id\":\"$TENANT_ID\",\"camera_id\":\"$CAMERA_ID\",\"appliance_id\":\"manual-upload\",\"gcs_uri\":\"$GCS_URI\",\"mode\":\"async\"}"
+
+# 5. Watch Results Land in Cloud SQL & Cloud Run Logs
+# Check pending detections created by async Cloud Tasks jobs
+curl -s "$CFG_URL/api/v1/tenants/$TENANT_ID/detections?status=pending_review" \
+  -H "X-API-Key: $API_KEY" | python3 -m json.tool
+
+# Tail inference logs live (shows /uploads/sign, Cloud Tasks dispatch, /infer/worker, Vertex Part.from_uri vs inline)
+gcloud beta run services logs tail video-surveillance-inference \
+  --region=us-central1 --project=adk-agents-518720
+
+#(Note: Because video-surveillance-inference and video-surveillance-config authenticate via X-API-Key rather than IAP, these curl commands hit them directly without needing a browser Google Sign-In cookie.)
+```
+
+### Submitting Test Clips Directly via CLI ([scripts/test_gcp_infer.sh](scripts/test_gcp_infer.sh))
+
+Test GCP Cloud Run (or local Docker Compose) directly from your terminal without running the Go appliance. Auto-resolves Cloud Run URLs via `gcloud` and auto-picks an existing camera (or creates `Curl Test Cam` if none exists):
+
+```bash
+# Check live inference settings (/api/v1/health)
+bash scripts/test_gcp_infer.sh --health
+
+# Default: direct GCS signed URL upload + async 202 (Cloud Tasks)
+bash scripts/test_gcp_infer.sh /path/to/clip.mp4
+
+# Direct GCS signed URL upload + sync 200 (waits for immediate result)
+bash scripts/test_gcp_infer.sh /path/to/clip.mp4 --upload gcs --mode sync
+
+# HTTP multipart upload + sync 200 or async 202
+bash scripts/test_gcp_infer.sh /path/to/clip.mp4 --upload http --mode sync
+bash scripts/test_gcp_infer.sh /path/to/clip.mp4 --upload http --mode async
+
+# Target local Docker Compose instead of GCP
+INF_URL=http://localhost:8000 CFG_URL=http://localhost:8011 \
+  bash scripts/test_gcp_infer.sh /path/to/clip.mp4 --upload http --mode sync
+```
+
 ## GCP Deployment, Resources & Observability
 
 The cloud control plane (`configuration-backend`, `inference-backend`, `frontend`, and `mock-webhook`) deploys to GCP project **`adk-agents-518720`** in **`us-central1`**, while the Go appliances and RTSP cameras run on-premises via [docker-compose.onprem.yml](docker-compose.onprem.yml). Full deployment & CI/CD instructions live in [deploy/gcp/README.md](deploy/gcp/README.md).

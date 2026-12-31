@@ -453,3 +453,122 @@ async def test_workflow_skips_paused_camera(
     assert clear_out.status == "skipped"
     assert clear_out.reason == "camera_paused"
     assert len(mock_state["registered_detections"]) == 0
+
+
+@pytest.mark.asyncio
+async def test_workflow_no_abort_co_detections_fan_out_matching_webhooks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    synthetic_mp4_path: Path,
+):
+    """In no_abort mode, co-detected threats produce one unified review and dispatch webhooks matching any detected key."""
+    monkeypatch.setenv("CONFIG_BACKEND_URL", "http://config-backend.test")
+    monkeypatch.setenv("INTERNAL_SERVICE_API_KEY", "test-internal-key")
+    monkeypatch.setenv("EVIDENCE_DIR", str(tmp_path / "evidence"))
+    monkeypatch.setenv("PUBLIC_BASE_URL", "http://localhost:8000")
+    monkeypatch.setenv("DETECTION_EXECUTION_MODE", "no_abort")
+    monkeypatch.setenv("WEBHOOK_RETRY_BASE_DELAY_SEC", "0.0")
+
+    transport, mock_state = _make_mock_backend_and_webhooks()
+    set_http_client_factory(lambda: httpx.AsyncClient(transport=transport))
+
+    async def both_trigger(
+        spec: DetectorSpec,
+        mp4_bytes: bytes,
+        ctx: ResolvedInferenceContext,
+    ) -> DetectorResult:
+        if spec.key == "firearm":
+            return DetectorResult(
+                detector_key="firearm",
+                detected=True,
+                confidence=0.93,
+                timestamp_sec=1.5,
+                bounding_box=[100, 100, 500, 500],
+                summary="Handgun visible.",
+            )
+        return DetectorResult(
+            detector_key="fire",
+            detected=True,
+            confidence=0.84,
+            timestamp_sec=2.2,
+            summary="Smoke and flames visible in background.",
+        )
+
+    set_detector_callable(both_trigger)
+
+    seen_co_detections: list[str] = []
+
+    async def capture_describer(ev, frame_bytes, mp4_bytes, mode):
+        seen_co_detections.extend(d.detector_key for d in ev.matched_detections)
+        return "Both firearm and fire observed in lobby scene."
+
+    set_describer_callable(capture_describer)
+
+    adk_app = App(
+        root_agent=build_video_detection_workflow(),
+        name="app",
+        resumability_config=ResumabilityConfig(is_resumable=True),
+    )
+    svc = SqliteSessionService(db_path=str(tmp_path / "no_abort.db"))
+    runner = Runner(app=adk_app, session_service=svc, auto_create_session=True)
+
+    inp = InferenceInput(
+        tenant_id="tenant-acme",
+        camera_id="cam-1",
+        appliance_id="app-worker-1",
+        clip_path=str(synthetic_mp4_path),
+        clip_filename=synthetic_mp4_path.name,
+    )
+
+    paused_interrupt_id = None
+    paused_invocation_id = None
+    async for ev in runner.run_async(
+        user_id="inference-service",
+        session_id="sess-no-abort-1",
+        new_message=types.Content(role="user", parts=[types.Part.from_text(text=inp.model_dump_json())]),
+    ):
+        if ev.long_running_tool_ids:
+            paused_interrupt_id = next(iter(ev.long_running_tool_ids))
+            paused_invocation_id = ev.invocation_id
+
+    assert paused_interrupt_id is not None
+    assert seen_co_detections == ["firearm", "fire"]
+    assert len(mock_state["registered_detections"]) == 1
+    reg = mock_state["registered_detections"][0]
+    assert reg["detector_key"] == "firearm"
+    assert [d["detector_key"] for d in reg["matched_detections_json"]] == ["firearm", "fire"]
+
+    # Confirm review -> BOTH wh-match (firearm) AND wh-other-detector (fire) should fire!
+    resume_msg = types.Content(
+        role="user",
+        parts=[
+            types.Part(
+                function_response=types.FunctionResponse(
+                    id=paused_interrupt_id,
+                    name="adk_request_input",
+                    response={
+                        "approved": True,
+                        "reviewer": "operator@acme.com",
+                        "notes": "Confirmed both threats",
+                    },
+                )
+            )
+        ],
+    )
+    summary_out: WebhookDispatchSummary | None = None
+    async for ev in runner.run_async(
+        user_id="inference-service",
+        session_id="sess-no-abort-1",
+        invocation_id=paused_invocation_id,
+        new_message=resume_msg,
+    ):
+        if isinstance(ev.output, dict) and ev.output.get("status") == "confirmed":
+            summary_out = WebhookDispatchSummary.model_validate(ev.output)
+
+    assert summary_out is not None
+    assert len(summary_out.deliveries) == 2
+    urls_called = {c["url"] for c in mock_state["webhook_calls"]}
+    assert urls_called == {"http://webhook.test/primary", "http://webhook.test/fire-only"}
+    for call in mock_state["webhook_calls"]:
+        assert call["json"]["matched_detectors"] == ["firearm", "fire"]
+        assert len(call["json"]["matched_detections"]) == 2

@@ -218,3 +218,237 @@ async def test_mock_inference_mode_deterministic(monkeypatch: pytest.MonkeyPatch
     assert res_hit.bounding_box is not None
     assert res_miss.detected is False
     assert res_miss.confidence < 0.70
+
+
+@pytest.mark.asyncio
+async def test_no_abort_mode_collects_all_positive_detections_and_picks_highest_confidence(
+    monkeypatch: pytest.MonkeyPatch,
+    synthetic_mp4_path: Path,
+):
+    """DETECTION_EXECUTION_MODE=no_abort runs every detector to completion and orders matches by confidence."""
+    monkeypatch.setenv("DETECTION_EXECUTION_MODE", "no_abort")
+    completed: list[str] = []
+
+    async def fake_detector(
+        spec: DetectorSpec,
+        mp4_bytes: bytes,
+        ctx: ResolvedInferenceContext,
+    ) -> DetectorResult:
+        if spec.key == "crowd":
+            await asyncio.sleep(0.01)
+            completed.append("crowd")
+            return DetectorResult(
+                detector_key="crowd",
+                detected=True,
+                confidence=0.81,
+                timestamp_sec=1.0,
+                summary="Dense crowd near entrance.",
+            )
+        if spec.key == "fire":
+            await asyncio.sleep(0.05)
+            completed.append("fire")
+            return DetectorResult(
+                detector_key="fire",
+                detected=True,
+                confidence=0.95,
+                timestamp_sec=2.5,
+                summary="Open flames visible on left.",
+            )
+        await asyncio.sleep(0.08)
+        completed.append("firearm")
+        return DetectorResult(
+            detector_key="firearm",
+            detected=False,
+            confidence=0.04,
+            summary="No firearm visible.",
+        )
+
+    specs = [
+        DetectorSpec(key="firearm", threshold=0.70, abort_on_detect=True),
+        DetectorSpec(key="fire", threshold=0.70, abort_on_detect=True),
+        DetectorSpec(key="crowd", threshold=0.70, abort_on_detect=True),
+    ]
+    resolved_ctx = _make_context(synthetic_mp4_path, specs)
+
+    @node(name="seed_no_abort")
+    async def seed_input(ctx, node_input):
+        return resolved_ctx.model_dump()
+
+    detect_node = ParallelEarlyAbortDetectorNode(
+        name="parallel_detect_no_abort",
+        detector_fn=fake_detector,
+    )
+    wf = Workflow(
+        name="test_no_abort",
+        edges=[(START, seed_input), (seed_input, detect_node)],
+    )
+    runner = InMemoryRunner(app=App(name="test_app", root_agent=wf))
+    await runner.session_service.create_session(app_name="test_app", user_id="u1", session_id="s-no-abort")
+
+    outputs: list[dict] = []
+    async for ev in runner.run_async(
+        user_id="u1",
+        session_id="s-no-abort",
+        new_message=types.Content(role="user", parts=[types.Part.from_text(text="go")]),
+    ):
+        if isinstance(ev.output, dict) and "triggered" in ev.output:
+            outputs.append(ev.output)
+
+    assert set(completed) == {"crowd", "fire", "firearm"}
+    result = ParallelDetectionOutput.model_validate(outputs[-1])
+    assert result.triggered is True
+    assert result.aborted_early is False
+    assert result.execution_mode == "no_abort"
+    assert result.cancelled_detectors == []
+    assert result.winning_detection is not None
+    assert result.winning_detection.detector_key == "fire"
+    assert result.winning_detection.confidence == pytest.approx(0.95)
+    assert [d.detector_key for d in result.matched_detections] == ["fire", "crowd"]
+
+
+@pytest.mark.asyncio
+async def test_respect_detector_mode_honors_per_detector_abort_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    synthetic_mp4_path: Path,
+):
+    """respect_detector lets abort_on_detect=False keep siblings running, then aborts when abort_on_detect=True hits."""
+    monkeypatch.setenv("DETECTION_EXECUTION_MODE", "respect_detector")
+    cancelled: list[str] = []
+
+    async def fake_detector(
+        spec: DetectorSpec,
+        mp4_bytes: bytes,
+        ctx: ResolvedInferenceContext,
+    ) -> DetectorResult:
+        if spec.key == "crowd":
+            await asyncio.sleep(0.01)
+            return DetectorResult(
+                detector_key="crowd",
+                detected=True,
+                confidence=0.80,
+                timestamp_sec=1.2,
+                summary="Crowd gathering.",
+            )
+        if spec.key == "fire":
+            await asyncio.sleep(0.05)
+            return DetectorResult(
+                detector_key="fire",
+                detected=True,
+                confidence=0.92,
+                timestamp_sec=2.1,
+                summary="Active flames.",
+            )
+        try:
+            await asyncio.sleep(10.0)
+            return DetectorResult(detector_key="firearm", detected=False, confidence=0.01)
+        except asyncio.CancelledError:
+            cancelled.append("firearm")
+            raise
+
+    specs = [
+        DetectorSpec(key="crowd", threshold=0.70, abort_on_detect=False),
+        DetectorSpec(key="fire", threshold=0.70, abort_on_detect=True),
+        DetectorSpec(key="firearm", threshold=0.70, abort_on_detect=True),
+    ]
+    resolved_ctx = _make_context(synthetic_mp4_path, specs)
+
+    @node(name="seed_respect")
+    async def seed_input(ctx, node_input):
+        return resolved_ctx.model_dump()
+
+    detect_node = ParallelEarlyAbortDetectorNode(
+        name="parallel_detect_respect",
+        detector_fn=fake_detector,
+    )
+    wf = Workflow(
+        name="test_respect_detector",
+        edges=[(START, seed_input), (seed_input, detect_node)],
+    )
+    runner = InMemoryRunner(app=App(name="test_app", root_agent=wf))
+    await runner.session_service.create_session(app_name="test_app", user_id="u1", session_id="s-respect")
+
+    outputs: list[dict] = []
+    async for ev in runner.run_async(
+        user_id="u1",
+        session_id="s-respect",
+        new_message=types.Content(role="user", parts=[types.Part.from_text(text="go")]),
+    ):
+        if isinstance(ev.output, dict) and "triggered" in ev.output:
+            outputs.append(ev.output)
+
+    result = ParallelDetectionOutput.model_validate(outputs[-1])
+    assert result.triggered is True
+    assert result.aborted_early is True
+    assert cancelled == ["firearm"]
+    assert result.cancelled_detectors == ["firearm"]
+    assert result.winning_detection is not None
+    assert result.winning_detection.detector_key == "fire"
+    assert [d.detector_key for d in result.matched_detections] == ["fire", "crowd"]
+
+
+@pytest.mark.asyncio
+async def test_abort_on_first_mode_overrides_detector_abort_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    synthetic_mp4_path: Path,
+):
+    """abort_on_first cancels remaining tasks on the first hit even if spec.abort_on_detect=False."""
+    monkeypatch.setenv("DETECTION_EXECUTION_MODE", "abort_on_first")
+    cancelled: list[str] = []
+
+    async def fake_detector(
+        spec: DetectorSpec,
+        mp4_bytes: bytes,
+        ctx: ResolvedInferenceContext,
+    ) -> DetectorResult:
+        if spec.key == "crowd":
+            await asyncio.sleep(0.02)
+            return DetectorResult(
+                detector_key="crowd",
+                detected=True,
+                confidence=0.88,
+                timestamp_sec=1.0,
+                summary="Dense crowd.",
+            )
+        try:
+            await asyncio.sleep(10.0)
+            return DetectorResult(detector_key=spec.key, detected=False, confidence=0.01)
+        except asyncio.CancelledError:
+            cancelled.append(spec.key)
+            raise
+
+    specs = [
+        DetectorSpec(key="crowd", threshold=0.70, abort_on_detect=False),
+        DetectorSpec(key="fire", threshold=0.70, abort_on_detect=False),
+    ]
+    resolved_ctx = _make_context(synthetic_mp4_path, specs)
+
+    @node(name="seed_strict")
+    async def seed_input(ctx, node_input):
+        return resolved_ctx.model_dump()
+
+    detect_node = ParallelEarlyAbortDetectorNode(
+        name="parallel_detect_strict",
+        detector_fn=fake_detector,
+    )
+    wf = Workflow(
+        name="test_abort_first",
+        edges=[(START, seed_input), (seed_input, detect_node)],
+    )
+    runner = InMemoryRunner(app=App(name="test_app", root_agent=wf))
+    await runner.session_service.create_session(app_name="test_app", user_id="u1", session_id="s-strict")
+
+    outputs: list[dict] = []
+    async for ev in runner.run_async(
+        user_id="u1",
+        session_id="s-strict",
+        new_message=types.Content(role="user", parts=[types.Part.from_text(text="go")]),
+    ):
+        if isinstance(ev.output, dict) and "triggered" in ev.output:
+            outputs.append(ev.output)
+
+    result = ParallelDetectionOutput.model_validate(outputs[-1])
+    assert result.triggered is True
+    assert result.aborted_early is True
+    assert result.execution_mode == "abort_on_first"
+    assert cancelled == ["fire"]
+    assert [d.detector_key for d in result.matched_detections] == ["crowd"]

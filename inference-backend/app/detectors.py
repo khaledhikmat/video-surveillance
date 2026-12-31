@@ -17,7 +17,7 @@ from google.adk.workflow import Node
 from google.genai import types
 from pydantic import Field
 
-from app.config import get_settings
+from app.config import DetectionExecutionMode, get_settings
 from app.schemas import (
     DetectorResult,
     DetectorSpec,
@@ -198,10 +198,18 @@ async def analyze_clip_with_gemini(
 
 
 class ParallelEarlyAbortDetectorNode(Node):
-    """Custom ADK Workflow Node running attached detectors concurrently with strict first-hit abort."""
+    """Custom ADK Workflow Node running attached detectors concurrently.
+
+    Supports three configurable execution modes (via ``DETECTION_EXECUTION_MODE`` or
+    node-level ``execution_mode`` override):
+      - ``respect_detector`` (default): honors each detector's ``abort_on_detect`` flag.
+      - ``no_abort``: never cancels sibling detectors; collects every positive hit.
+      - ``abort_on_first``: cancels remaining detectors immediately on the first positive hit.
+    """
 
     name: str = "parallel_detect"
     detector_fn: Any = Field(default=None, exclude=True)
+    execution_mode: DetectionExecutionMode | None = Field(default=None, exclude=True)
 
     def _resolve_detector_fn(self) -> DetectorCallable:
         if self.detector_fn is not None:
@@ -209,6 +217,11 @@ class ParallelEarlyAbortDetectorNode(Node):
         if _detector_override is not None:
             return _detector_override
         return analyze_clip_with_gemini
+
+    def _resolve_execution_mode(self) -> DetectionExecutionMode:
+        if self.execution_mode is not None:
+            return self.execution_mode
+        return get_settings().detection_execution_mode
 
     async def _run_one(
         self,
@@ -227,11 +240,13 @@ class ParallelEarlyAbortDetectorNode(Node):
             if isinstance(node_input, ResolvedInferenceContext)
             else ResolvedInferenceContext.model_validate(node_input)
         )
+        exec_mode = self._resolve_execution_mode()
         detectors = resolved.detectors
         if not detectors:
             output = ParallelDetectionOutput(
                 triggered=False,
                 aborted_early=False,
+                execution_mode=exec_mode,
                 tenant_id=resolved.tenant_id,
                 camera_id=resolved.camera_id,
                 camera_name=resolved.camera_name,
@@ -261,8 +276,8 @@ class ParallelEarlyAbortDetectorNode(Node):
         pending: set[asyncio.Task[DetectorResult]] = set(task_to_spec.keys())
 
         all_results: list[DetectorResult] = []
+        matched_detections: list[DetectorResult] = []
         detector_errors: list[str] = []
-        winning_detection: DetectorResult | None = None
         cancelled_detectors: list[str] = []
         aborted_early = False
 
@@ -272,6 +287,7 @@ class ParallelEarlyAbortDetectorNode(Node):
                     pending,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
+                abort_now = False
                 for finished_task in done:
                     spec = task_to_spec[finished_task]
                     try:
@@ -291,21 +307,26 @@ class ParallelEarlyAbortDetectorNode(Node):
 
                     all_results.append(result)
 
-                    if (
-                        winning_detection is None
-                        and result.detected
-                        and result.confidence >= spec.threshold
-                    ):
-                        winning_detection = result
-                        # Strict first-hit early abort: cancel all remaining in-flight tasks immediately
-                        if pending:
-                            aborted_early = True
-                            for p_task in pending:
-                                cancelled_detectors.append(task_to_spec[p_task].key)
-                                p_task.cancel()
-                            await asyncio.gather(*pending, return_exceptions=True)
-                            pending.clear()
-                        break
+                    if result.detected and result.confidence >= spec.threshold:
+                        matched_detections.append(result)
+                        should_abort = (
+                            exec_mode == "abort_on_first"
+                            or (exec_mode == "respect_detector" and spec.abort_on_detect)
+                        )
+                        if should_abort:
+                            abort_now = True
+                            break
+
+                if abort_now and pending:
+                    aborted_early = True
+                    for p_task in pending:
+                        cancelled_detectors.append(task_to_spec[p_task].key)
+                        p_task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    pending.clear()
+                    break
+                if abort_now:
+                    break
         finally:
             # Ensure no orphan tasks remain on outer cancellation or exception
             if pending:
@@ -313,13 +334,23 @@ class ParallelEarlyAbortDetectorNode(Node):
                     p_task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
 
-        if winning_detection is None and len(detector_errors) == len(detectors):
+        if not matched_detections and len(detector_errors) == len(detectors):
             raise RuntimeError(f"All detectors failed: {'; '.join(detector_errors)}")
+
+        # Order matched detections by highest confidence (preserving arrival order on ties)
+        ordered_matches = sorted(
+            matched_detections,
+            key=lambda d: d.confidence,
+            reverse=True,
+        )
+        winning_detection = ordered_matches[0] if ordered_matches else None
 
         output = ParallelDetectionOutput(
             triggered=winning_detection is not None,
             aborted_early=aborted_early,
+            execution_mode=exec_mode,
             winning_detection=winning_detection,
+            matched_detections=ordered_matches,
             all_results=all_results,
             cancelled_detectors=cancelled_detectors,
             tenant_id=resolved.tenant_id,

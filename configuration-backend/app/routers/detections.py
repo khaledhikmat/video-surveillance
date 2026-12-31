@@ -160,16 +160,36 @@ async def create_detection(
             detail="Detection with this id already exists",
         ) from exc
 
-    severity = "critical" if payload.detector_key in ("firearm", "fire") else "warning"
+    matched_keys: list[str] = []
+    for item in payload.matched_detections_json or []:
+        if isinstance(item, dict) and item.get("detector_key"):
+            k = str(item["detector_key"])
+            if k not in matched_keys:
+                matched_keys.append(k)
+    if payload.detector_key not in matched_keys:
+        matched_keys.insert(0, payload.detector_key)
+
+    extra_keys = [k for k in matched_keys if k != payload.detector_key]
+    severity = "critical" if any(k in ("firearm", "fire") for k in matched_keys) else "warning"
+    title_detectors = (
+        f"{payload.detector_key} (+{', '.join(extra_keys)})"
+        if extra_keys
+        else payload.detector_key
+    )
+    extra_msg = (
+        f" Co-detected: {', '.join(extra_keys)}."
+        if extra_keys
+        else ""
+    )
     await notifier.emit_notification(
         db,
         tenant_id=payload.tenant_id,
         severity=severity,
         category="detection_pending",
-        title=f"Pending review: {payload.detector_key} on {camera.name}",
+        title=f"Pending review: {title_detectors} on {camera.name}",
         message=(
             f"Detector '{payload.detector_key}' triggered on camera '{camera.name}' "
-            f"(confidence {payload.confidence:.0%}). Human review required."
+            f"(confidence {payload.confidence:.0%}).{extra_msg} Human review required."
         ),
         resource_type="detection",
         resource_id=detection.id,
@@ -187,6 +207,7 @@ async def create_detection(
             "camera_id": hydrated.camera_id,
             "camera_name": camera.name,
             "detector_key": hydrated.detector_key,
+            "matched_detectors": matched_keys,
             "confidence": hydrated.confidence,
             "status": hydrated.status,
             "frame_url": hydrated.frame_url,

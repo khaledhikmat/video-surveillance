@@ -383,6 +383,7 @@ class DetectionCreate(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
     timestamp_sec: float | None = Field(default=None, ge=0.0)
     bounding_box_json: Any = None
+    matched_detections_json: list[dict[str, Any]] | None = None
     summary: str = ""
     description: str = ""
     frame_url: str | None = None
@@ -416,6 +417,7 @@ class DetectionResponse(ORMBase):
     confidence: float
     timestamp_sec: float | None
     bounding_box_json: Any
+    matched_detections_json: list[dict[str, Any]] | None = None
     summary: str
     description: str = ""
     frame_url: str | None

@@ -175,17 +175,31 @@ export const TestClipModal: React.FC<TestClipModalProps> = ({
                   </>
                 )}
               </div>
-              {result.aborted_early && (
+              {result.aborted_early ? (
                 <span className="rounded bg-indigo-500/20 px-2 py-0.5 text-[10px] font-semibold uppercase text-indigo-300">
                   Early-Aborted
                 </span>
-              )}
+              ) : result.status === 'pending_review' && (result.matched_detections?.length || 0) > 1 ? (
+                <span className="rounded bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-300">
+                  {result.matched_detections!.length} Detectors Matched
+                </span>
+              ) : null}
             </div>
 
             {result.detector_key && (
               <div className="space-y-2">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <DetectorBadge detectorKey={result.detector_key} size="md" />
+                  {(result.matched_detections || [])
+                    .filter((m) => m.detector_key !== result.detector_key)
+                    .map((m) => (
+                      <span
+                        key={m.detector_key}
+                        className="inline-flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-semibold text-amber-200"
+                      >
+                        +{m.detector_key} ({Math.round(m.confidence * 100)}%)
+                      </span>
+                    ))}
                   {result.detection_id && (
                     <span className="font-mono text-[11px] text-slate-400">
                       ID: {result.detection_id}

@@ -284,8 +284,10 @@ async def extract_frame_node(ctx: Context, node_input: Any) -> Event:
         clip_url=clip_url,
         captured_at=det_out.captured_at,
         aborted_early=det_out.aborted_early,
+        execution_mode=det_out.execution_mode,
         cancelled_detectors=det_out.cancelled_detectors,
         detection=winning,
+        matched_detections=det_out.matched_detections or [winning],
     )
     return Event(
         output=extracted.model_dump(),
@@ -382,6 +384,7 @@ async def register_review_node(ctx: Context, node_input: Any) -> Event:
     adk_invocation_id = ctx.invocation_id or ""
     interrupt_id = f"review_{detection_id}"
 
+    matched = described.matched_detections or [winning]
     registration_payload: dict[str, Any] = {
         "id": detection_id,
         "tenant_id": described.tenant_id,
@@ -396,6 +399,7 @@ async def register_review_node(ctx: Context, node_input: Any) -> Event:
         "timestamp_sec": winning.timestamp_sec if winning.timestamp_sec is not None else 0.0,
         "bounding_box": winning.bounding_box,
         "bounding_box_json": winning.bounding_box,
+        "matched_detections_json": [d.model_dump() for d in matched],
         "summary": winning.summary,
         "description": described.description,
         "frame_url": described.frame_url,
@@ -424,8 +428,10 @@ async def register_review_node(ctx: Context, node_input: Any) -> Event:
         clip_url=described.clip_url,
         captured_at=described.captured_at,
         aborted_early=described.aborted_early,
+        execution_mode=described.execution_mode,
         cancelled_detectors=described.cancelled_detectors,
         detection=winning,
+        matched_detections=matched,
         description=described.description,
         description_mode=described.description_mode,
     )
@@ -496,6 +502,7 @@ async def dispatch_webhooks_node(ctx: Context, node_input: Any) -> Event:
         timestamp_sec=ev.detection.timestamp_sec,
         summary=ev.detection.summary,
         description=ev.description,
+        matched_detections=[d.model_dump() for d in (ev.matched_detections or [ev.detection])],
         frame_url=ev.frame_url,
         clip_url=ev.clip_url,
         reviewed_by=reviewed.decision.reviewer,

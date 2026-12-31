@@ -268,6 +268,7 @@ async def dispatch_tenant_webhooks(
     timestamp_sec: float | None,
     summary: str,
     description: str = "",
+    matched_detections: list[dict[str, Any]] | None = None,
     frame_url: str,
     clip_url: str,
     reviewed_by: str,
@@ -277,12 +278,19 @@ async def dispatch_tenant_webhooks(
     settings = get_settings()
     webhooks = await fetch_tenant_webhooks(tenant_id)
 
+    matched_list = list(matched_detections or [])
+    matched_keys = {detector_key} | {
+        str(d.get("detector_key"))
+        for d in matched_list
+        if isinstance(d, dict) and d.get("detector_key")
+    }
+
     matching: list[dict[str, Any]] = []
     for wh in webhooks:
         if not wh.get("enabled", True):
             continue
         wh_keys = wh.get("detector_keys") or []
-        if wh_keys and detector_key not in wh_keys:
+        if wh_keys and not (matched_keys & set(wh_keys)):
             continue
         matching.append(wh)
 
@@ -293,6 +301,13 @@ async def dispatch_tenant_webhooks(
         "camera_id": camera_id,
         "camera_name": camera_name,
         "detector_key": detector_key,
+        "matched_detectors": [
+            str(d.get("detector_key"))
+            for d in matched_list
+            if isinstance(d, dict) and d.get("detector_key")
+        ]
+        or [detector_key],
+        "matched_detections": matched_list,
         "confidence": confidence,
         "timestamp_sec": timestamp_sec if timestamp_sec is not None else 0.0,
         "summary": summary,

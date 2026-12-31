@@ -100,7 +100,9 @@ class ParallelDetectionOutput(BaseModel):
 
     triggered: bool
     aborted_early: bool = False
+    execution_mode: str = "respect_detector"
     winning_detection: DetectorResult | None = None
+    matched_detections: list[DetectorResult] = Field(default_factory=list)
     all_results: list[DetectorResult] = Field(default_factory=list)
     cancelled_detectors: list[str] = Field(default_factory=list)
     # Carried context for downstream nodes
@@ -130,8 +132,10 @@ class ExtractedEvidenceOutput(BaseModel):
     clip_url: str
     captured_at: str
     aborted_early: bool = False
+    execution_mode: str = "respect_detector"
     cancelled_detectors: list[str] = Field(default_factory=list)
     detection: DetectorResult
+    matched_detections: list[DetectorResult] = Field(default_factory=list)
 
 
 class DescribedEvidenceOutput(ExtractedEvidenceOutput):
@@ -158,8 +162,10 @@ class EvidenceCaptureOutput(BaseModel):
     clip_url: str
     captured_at: str
     aborted_early: bool = False
+    execution_mode: str = "respect_detector"
     cancelled_detectors: list[str] = Field(default_factory=list)
     detection: DetectorResult
+    matched_detections: list[DetectorResult] = Field(default_factory=list)
     description: str = ""
     description_mode: DescriptionExecutionMode = "frame_only"
 
@@ -221,6 +227,8 @@ class InferResponse(BaseModel):
     detector_key: str | None = None
     confidence: float | None = None
     aborted_early: bool = False
+    execution_mode: str | None = None
+    matched_detections: list[DetectorResult] = Field(default_factory=list)
     frame_url: str | None = None
     clip_url: str | None = None
     summary: str | None = None

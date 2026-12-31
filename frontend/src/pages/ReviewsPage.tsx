@@ -371,7 +371,14 @@ export const ReviewsPage: React.FC = () => {
                         )}
                         <div className="min-w-0 flex-1 space-y-1">
                           <div className="flex items-center justify-between gap-2">
-                            <DetectorBadge detectorKey={det.detector_key} />
+                            <div className="flex flex-wrap items-center gap-1">
+                              <DetectorBadge detectorKey={det.detector_key} />
+                              {(det.matched_detections_json?.length || 0) > 1 && (
+                                <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+                                  +{det.matched_detections_json!.length - 1}
+                                </span>
+                              )}
+                            </div>
                             <span className="font-mono text-[11px] font-bold text-red-300">
                               {Math.round(det.confidence * 100)}%
                             </span>
@@ -406,6 +413,19 @@ export const ReviewsPage: React.FC = () => {
                           detectorKey={selectedPending.detector_key}
                           size="md"
                         />
+                        {(selectedPending.matched_detections_json || [])
+                          .filter((m) => m.detector_key !== selectedPending.detector_key)
+                          .map((m) => (
+                            <span
+                              key={m.detector_key}
+                              className="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-xs font-semibold text-amber-200"
+                            >
+                              + {formatDetectorLabel(m.detector_key)}{' '}
+                              <span className="font-mono text-[11px] text-amber-300">
+                                {Math.round(m.confidence * 100)}%
+                              </span>
+                            </span>
+                          ))}
                         <DetectionStatusPill status={selectedPending.status} />
                         <span className="font-mono text-xs text-slate-500">
                           {selectedPending.id}
@@ -553,6 +573,38 @@ export const ReviewsPage: React.FC = () => {
 
                   {/* AI Scene Description & Detector Summary */}
                   <div className="space-y-2.5">
+                    {selectedPending.matched_detections_json &&
+                      selectedPending.matched_detections_json.length > 1 && (
+                        <div className="rounded-lg border border-amber-500/30 bg-amber-950/20 p-3.5">
+                          <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">
+                            All Matched Detectors ({selectedPending.matched_detections_json.length})
+                          </div>
+                          <div className="mt-2 space-y-1.5">
+                            {selectedPending.matched_detections_json.map((m) => (
+                              <div
+                                key={m.detector_key}
+                                className="flex flex-wrap items-baseline justify-between gap-2 rounded border border-slate-800/80 bg-slate-950/60 px-2.5 py-1.5 text-xs"
+                              >
+                                <div className="flex items-center gap-2">
+                                  <DetectorBadge detectorKey={m.detector_key} />
+                                  <span className="font-mono font-semibold text-amber-300">
+                                    {Math.round(m.confidence * 100)}%
+                                  </span>
+                                  {typeof m.timestamp_sec === 'number' && (
+                                    <span className="font-mono text-[11px] text-slate-500">
+                                      @{m.timestamp_sec.toFixed(1)}s
+                                    </span>
+                                  )}
+                                </div>
+                                {m.summary && (
+                                  <span className="text-slate-300">{m.summary}</span>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
                     {selectedPending.description && (
                       <div className="rounded-lg border border-indigo-500/30 bg-indigo-950/25 p-3.5">
                         <div className="text-[11px] font-semibold uppercase tracking-wider text-indigo-300">
@@ -770,7 +822,19 @@ export const ReviewsPage: React.FC = () => {
                               )}
                             </td>
                             <td className="px-4 py-3">
-                              <DetectorBadge detectorKey={det.detector_key} />
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <DetectorBadge detectorKey={det.detector_key} />
+                                {(det.matched_detections_json || [])
+                                  .filter((m) => m.detector_key !== det.detector_key)
+                                  .map((m) => (
+                                    <span
+                                      key={m.detector_key}
+                                      className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200"
+                                    >
+                                      +{m.detector_key}
+                                    </span>
+                                  ))}
+                              </div>
                             </td>
                             <td className="w-36 px-4 py-3">
                               <ConfidenceBar confidence={det.confidence} />

@@ -35,12 +35,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not inspector.has_table("detection_events"):
             return
         existing_cols = {col["name"] for col in inspector.get_columns("detection_events")}
-        if "description" not in existing_cols:
-            with engine.begin() as conn:
+        with engine.begin() as conn:
+            if "description" not in existing_cols:
                 conn.execute(
                     text(
                         "ALTER TABLE detection_events "
                         "ADD COLUMN description TEXT NOT NULL DEFAULT ''"
+                    )
+                )
+            if "matched_detections_json" not in existing_cols:
+                col_type = "JSON" if engine.dialect.name == "postgresql" else "TEXT"
+                conn.execute(
+                    text(
+                        "ALTER TABLE detection_events "
+                        f"ADD COLUMN matched_detections_json {col_type}"
                     )
                 )
 

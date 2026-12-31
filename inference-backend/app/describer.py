@@ -84,14 +84,32 @@ def _build_description_prompt(
             "object or hazard is clearly visible inside or near the bounding box."
         )
 
+    secondary = [
+        d for d in (evidence.matched_detections or []) if d.detector_key != det.detector_key
+    ]
+    co_detected_part = ""
+    if secondary:
+        lines = [
+            f"  - {d.detector_key} ({d.confidence:.0%}"
+            + (f", @{d.timestamp_sec:.2f}s" if d.timestamp_sec is not None else "")
+            + f"): {d.summary or 'No summary'}"
+            for d in secondary
+        ]
+        co_detected_part = (
+            "Additional co-detected threats in this same clip:\n"
+            + "\n".join(lines)
+            + "\nAddress both the primary and co-detected threats in your description.\n"
+        )
+
     return (
         "You are a senior Security Operations Center (SOC) triage analyst preparing a brief for "
         "a human reviewer who must decide whether to confirm or dismiss an automated alert.\n\n"
         f"Camera: {evidence.camera_name or evidence.camera_id}{location_part}\n"
-        f"Triggered detector: {det.detector_key} (confidence: {det.confidence:.0%})\n"
+        f"Primary triggered detector: {det.detector_key} (confidence: {det.confidence:.0%})\n"
         f"{ts_part}"
         f"{bbox_part}"
-        f"Initial detector note: {det.summary or 'None'}\n\n"
+        f"Initial detector note: {det.summary or 'None'}\n"
+        f"{co_detected_part}\n"
         f"{media_guidance}\n\n"
         "Return JSON strictly matching the schema:\n"
         "- scene_description: Detailed 2-4 sentence factual, objective description of subjects, "
@@ -128,9 +146,16 @@ async def describe_detection_mock(
         if det.timestamp_sec is not None
         else ""
     )
+    secondary = [
+        d for d in (evidence.matched_detections or []) if d.detector_key != det.detector_key
+    ]
+    co_detail = ""
+    if secondary:
+        co_list = ", ".join(f"{d.detector_key} ({d.confidence:.0%})" for d in secondary)
+        co_detail = f" Co-detected: {co_list}."
     return (
         f"[MOCK/{mode}] Inspected {media_detail} from {cam_label}. "
-        f"Flagged '{det.detector_key}' at {det.confidence:.0%} confidence{ts_detail}. "
+        f"Flagged '{det.detector_key}' at {det.confidence:.0%} confidence{ts_detail}.{co_detail} "
         f"{det.summary}"
     ).strip()
 

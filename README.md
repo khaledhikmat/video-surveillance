@@ -1,4 +1,4 @@
-# Video Detectors
+# Video Surveillance
 
 Multi-tenant IP camera (RTSP) video surveillance and threat-detection platform built with Golang, Python FastAPI (SQLite locally / Cloud SQL PostgreSQL on GCP), Google ADK Workflows + Gemini (`gemini-helium`), and React.
 
@@ -21,6 +21,8 @@ Multi-tenant IP camera (RTSP) video surveillance and threat-detection platform b
 2. Launch the full stack (including MediaMTX RTSP broker, simulated moving camera, manager + worker appliances, and mock webhook receiver):
    ```bash
    docker compose up --build
+   # override env vars
+   DESCRIPTION_MODE=frame_only docker compose up --build
    ```
 3. Open the SOC Admin UI at [http://localhost:5173](http://localhost:5173).
    - Seeded demo tenant: **Acme Corp** (`tenant-acme`, API key: `acme-dev-api-key`)
@@ -120,6 +122,30 @@ cp .env.onprem.example .env.onprem
 docker compose -f docker-compose.onprem.yml --env-file .env.onprem up --build
 ```
 
+### Re-deploying a Branch to GCP Without Merging
+
+You can deploy changes from a feature branch directly to Cloud Run before merging to `main`/`master` in two ways:
+
+1. **Directly from your Mac** (works even with local uncommitted changes; requires `gcloud auth login`):
+   ```bash
+   # Deploy config, inference, and frontend (skip mock-webhook if unchanged)
+   DEPLOY_MOCK_WEBHOOK=false DESCRIPTION_MODE=frame_only bash deploy/gcp/03-deploy-services.sh
+
+   # Or deploy a single service (config | inference | frontend | webhook)
+   DESCRIPTION_MODE=frame_and_clip bash deploy/gcp/03-deploy-services.sh inference
+
+   # Toggle an env var on Cloud Run without rebuilding (~5s)
+   gcloud run services update video-surveillance-inference \
+     --region=us-central1 --project=adk-agents-518720 \
+     --update-env-vars="DESCRIPTION_MODE=frame_and_clip"
+   ```
+2. **Via GitHub Actions (`workflow_dispatch`)** on a pushed branch (runs all CI tests + deploys):
+   ```bash
+   git push -u origin <your-branch>
+   gh workflow run deploy-gcp.yml --ref <your-branch> -f target_service=all
+   ```
+   Or in GitHub: **Actions → Test and Deploy to GCP Cloud Run → Run workflow** → pick your branch and `target_service` (`all`, `config`, `inference`, `frontend`, or `webhook`).
+
 ### UI Access Control (Cloud Run IAP)
 
 `video-surveillance-ui` is protected by Google Cloud Run native Identity-Aware Proxy (IAP) using a custom OAuth Web Client (`video-surveillance-iap`). To grant another Google user access, add them in **both** places:
@@ -142,3 +168,15 @@ gcloud sql instances patch video-surveillance-pg --activation-policy=NEVER --pro
 # Resume Cloud SQL
 gcloud sql instances patch video-surveillance-pg --activation-policy=ALWAYS --project=adk-agents-518720
 ```
+
+## Development/Deployment Cycle
+
+- Create a new branch from main with feature name
+- Implement the feature
+- Test the feature locally
+- Deploy to GCP without merging
+- Test the heature in GCP
+- Merge to main whicb triggers re-deployment
+- Re-test the heature in GCP
+- Tag (from Git) using feature description
+

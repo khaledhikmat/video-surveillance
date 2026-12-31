@@ -82,6 +82,21 @@ Then set the two printed GitHub Repository Variables (`GCP_WORKLOAD_IDENTITY_PRO
 
 Every push to `main` or `master` will now automatically run all 4 test suites (`pytest`, `go test -race`, `tsc && vite build`) and deploy to Cloud Run via [.github/workflows/deploy-gcp.yml](../../.github/workflows/deploy-gcp.yml).
 
+### Re-deploying a Feature Branch Without Merging
+
+- **From your Mac:**
+  ```bash
+  DEPLOY_MOCK_WEBHOOK=false DESCRIPTION_MODE=frame_only bash deploy/gcp/03-deploy-services.sh
+  # Or a single service: bash deploy/gcp/03-deploy-services.sh inference
+  ```
+- **From GitHub Actions (`workflow_dispatch`):** Push your branch and trigger **Actions → Test and Deploy to GCP Cloud Run → Run workflow** on that branch (or run `gh workflow run deploy-gcp.yml --ref <branch> -f target_service=all`).
+- **Env-only update without rebuilding:**
+  ```bash
+  gcloud run services update video-surveillance-inference \
+    --region=us-central1 --project=adk-agents-518720 \
+    --update-env-vars="DESCRIPTION_MODE=frame_and_clip"
+  ```
+
 ---
 
 ## Cost Control / Teardown

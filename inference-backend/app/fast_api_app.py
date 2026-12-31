@@ -571,17 +571,27 @@ async def get_infer_job_status(
 async def execute_queued_worker_job(
     request: Request,
 ) -> InferJobStatusResponse:
-    """Internal Cloud Tasks worker target executing a single queued InferenceInput."""
+    """Internal Cloud Tasks worker target executing a single queued InferenceInput.
+
+    Runs the ADK workflow directly (via job status tracker) and returns 502 on failure
+    so Cloud Tasks automatically retries transient errors with exponential backoff.
+    """
     body = await request.json()
     job_id = str(body.get("job_id") or f"job-{uuid.uuid4().hex[:14]}")
     wf_input = InferenceInput.model_validate(body.get("workflow_input") or body)
     runner = _get_runner(request)
     queue = _get_job_queue(request)
-    return await queue.execute_job(
+    job = await queue.execute_job(
         job_id,
         wf_input,
         lambda inp: _execute_inference_workflow(runner, inp),
     )
+    if job.status == "failed":
+        raise HTTPException(
+            status_code=502,
+            detail=job.error or f"Inference worker job {job_id} failed",
+        )
+    return job
 
 
 async def _resolve_invocation_id(

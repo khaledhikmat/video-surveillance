@@ -21,7 +21,7 @@ load_config ──► parallel_detect ──► extract_frame ──► describe
    (skip?)        (clear?)
 ```
 
-You can inspect the live active settings of any running instance at **`GET /api/v1/health`** (`model`, `description_model`, `description_mode`, `detection_execution_mode`, `mock_mode`).
+You can inspect the live active settings of any running instance at **`GET /api/v1/health`** (`model`, `description_model`, `description_mode`, `detection_execution_mode`, `infer_default_mode`, `infer_queue_backend`, `queue_depth`, `ingest_bucket`, `media_input_strategy`, `mock_mode`).
 
 ### 1. Parallel Detection & Abort Behavior (`DETECTION_EXECUTION_MODE`)
 
@@ -59,8 +59,8 @@ Two independent levers control how clips travel from edge appliances into Gemini
 - **`INFER_DEFAULT_MODE=sync`** *(default)*: `POST /api/v1/infer` and `POST /api/v1/infer/uri` wait for Gemini + frame capture and return `200 OK` with the final result. Best for the UI **Test Clip Inference** modal.
 - **`INFER_DEFAULT_MODE=async`** (or per-request `?mode=async` / form `mode=async`, used by Go appliances via `INFER_ASYNC=true`): immediately enqueues the clip and returns **`202 Accepted`** (`{status: "accepted", job_id, status_url}`). Poll **`GET /api/v1/infer/jobs/{job_id}`** for completion, or wait for the live SSE alert if a threat triggers.
 - **Queue backends (`INFER_QUEUE_BACKEND`)**:
-  - **`memory`** *(default)*: Bounded `asyncio.Queue` (`INFER_WORKERS=4`, `INFER_QUEUE_MAX_SIZE=128`; returns `429 Too Many Requests` + `Retry-After: 5` on overflow). Cloud Run deploys with `--no-cpu-throttling` so background workers run at full CPU.
-  - **`cloud_tasks`**: Dispatches durable HTTP tasks to `CLOUD_TASKS_QUEUE` targeting `POST /api/v1/infer/worker` for horizontal Cloud Run auto-scaling and restart durability.
+  - **`cloud_tasks`** *(default on GCP via `deploy/gcp/env.sh`)*: Managed **push** queue (`CLOUD_TASKS_QUEUE`). Cloud Tasks durably buffers clips, enforces rate/concurrency limits (`20/sec`, `16` concurrent), retries failures (`5s`–`60s` backoff), and HTTP POSTs each task to `POST /api/v1/infer/worker` across auto-scaled Cloud Run instances (no pull/listener daemon required; scales to zero when idle).
+  - **`memory`** *(default locally in Docker Compose)*: Bounded in-process `asyncio.Queue` (`INFER_WORKERS=4`, `INFER_QUEUE_MAX_SIZE=128`; returns `429 Too Many Requests` + `Retry-After: 5` on overflow). Intended for local dev and offline tests.
 
 #### B. Upload Pattern (`UPLOAD_MODE` on Go Appliance) & Vertex AI `Part.from_uri("gs://...")`
 
@@ -77,11 +77,17 @@ Two independent levers control how clips travel from edge appliances into Gemini
 | `DETECTION_EXECUTION_MODE` | `respect_detector` | `respect_detector` \| `no_abort` \| `abort_on_first` |
 | `DESCRIPTION_MODE` | `frame_only` | `frame_only` \| `frame_and_clip` \| `disabled` |
 | `DESCRIPTION_MODEL` | *(same as `DETECTOR_MODEL`)* | Optional separate Gemini model for `describe_detection_node` |
-| `INFER_DEFAULT_MODE` | `sync` | Default `/api/v1/infer` behavior: `sync` (`200 OK`) \| `async` (`202 Accepted` + queue) |
-| `INFER_QUEUE_BACKEND` | `memory` | Async queue driver: `memory` (bounded worker pool) \| `cloud_tasks` |
-| `INFER_WORKERS` / `INFER_QUEUE_MAX_SIZE` | `4` / `128` | Concurrent background workers and queue cap (`429` when full) |
+| `INFER_DEFAULT_MODE` | `sync` | Default `/api/v1/infer` behavior when caller omits `mode`: `sync` (`200 OK`) \| `async` (`202 Accepted`) |
+| `INFER_QUEUE_BACKEND` | `memory` (local) / `cloud_tasks` (GCP) | Async queue driver: `cloud_tasks` (durable multi-instance push queue) \| `memory` (local worker pool) |
+| `CLOUD_TASKS_QUEUE` | *(set by GCP deploy)* | Full Cloud Tasks queue resource path (`projects/<p>/locations/<r>/queues/<q>`) |
+| `INFER_WORKERS` / `INFER_QUEUE_MAX_SIZE` | `4` / `128` | Local `memory` backend worker count and queue cap (`429` when full) |
 | `GOOGLE_GENAI_USE_VERTEXAI` | `false` | `true` switches Gemini to Vertex AI and enables zero-download `Part.from_uri("gs://...")` |
-| `INGEST_BUCKET` / `EVIDENCE_BUCKET` | *(unset locally)* | GCS bucket for direct signed uploads (`ingest/...`) and durable evidence (`evidence/...`) |
+| `GOOGLE_CLOUD_PROJECT` / `GOOGLE_CLOUD_LOCATION` | *(GCP project)* / `global` | Required when `GOOGLE_GENAI_USE_VERTEXAI=true` |
+| `GEMINI_API_KEY` | *(required for AI Studio)* | API key when `GOOGLE_GENAI_USE_VERTEXAI=false` |
+| `EVIDENCE_BUCKET` / `EVIDENCE_GCS_PREFIX` | *(unset locally)* / `evidence` | GCS bucket & prefix for durable confirmed frames/clips on Cloud Run |
+| `INGEST_BUCKET` / `INGEST_GCS_PREFIX` | *(defaults to `EVIDENCE_BUCKET`)* / `ingest` | GCS bucket & prefix for direct appliance signed uploads |
+| `SIGNED_URL_TTL_SEC` | `300` | Expiration (seconds) of minted V4 GCS signed `PUT` URLs |
+| `GCS_SIGNING_SERVICE_ACCOUNT` | *(auto-detected on Cloud Run)* | Service account email used for keyless IAM `signBlob` V4 URL signing |
 | `MOCK_INFERENCE` | `false` | `true` enables deterministic offline mock detection (no Gemini API calls; triggers on filename tokens like `firearm`, `fire`, `crowd`) |
 | `MOCK_TRIGGER_DETECTOR` | *(unset)* | In `MOCK_INFERENCE=true` mode, force a specific detector key (or `any`) to trigger on every clip |
 | `EVIDENCE_DIR` | `./data/evidence` | Local disk directory for uploaded clips and extracted JPEG frames |
@@ -89,7 +95,7 @@ Two independent levers control how clips travel from edge appliances into Gemini
 | `WEBHOOK_MAX_RETRIES` | `3` | Retry attempts (exponential backoff) for confirmed webhook deliveries |
 | `OTEL_TO_CLOUD` | `false` | `true` exports ADK workflow & Gemini OpenTelemetry spans to Google Cloud Trace |
 
-### 5. Common Configuration Recipes
+### 5. Common Inference Recipes
 
 ```bash
 # Local Docker Compose: collect all threats + rich frame+clip triage descriptions
@@ -103,8 +109,78 @@ gcloud run services update video-surveillance-inference \
   --region=us-central1 --project=adk-agents-518720 \
   --update-env-vars="GOOGLE_GENAI_USE_VERTEXAI=true,DETECTION_EXECUTION_MODE=no_abort,DESCRIPTION_MODE=frame_only"
 
+# Cloud Run: roll back to synchronous mode or AI Studio anytime in ~5s
+gcloud run services update video-surveillance-inference \
+  --region=us-central1 --project=adk-agents-518720 \
+  --update-env-vars="GOOGLE_GENAI_USE_VERTEXAI=false,INFER_DEFAULT_MODE=sync"
+
 # Verify live active inference settings on Cloud Run or locally
 curl -s http://localhost:8000/api/v1/health | python3 -m json.tool
+```
+
+## Appliance Configuration Guide
+
+The Go edge binary ([appliance/cmd/appliance](appliance/cmd/appliance/main.go)) accepts every setting via **environment variable** or matching **CLI flag** (flags override env vars).
+
+### 1. Appliance Roles (`APPLIANCE_ROLE`)
+
+| `APPLIANCE_ROLE` | Behavior |
+|---|---|
+| **`worker`** | Polls `/config`, pulls up to `MAX_CAMERAS` (40) RTSP streams via `ffmpeg -c:v copy`, drops stagnant clips, uploads active 5s MP4s, and sends camera health heartbeats. |
+| **`manager`** | Sends manager heartbeats, watches `DISCOVERY_FILE` for newly added cameras, detects stale/offline workers (`>30s` without heartbeat), and auto-pairs unassigned/orphaned cameras onto least-loaded healthy workers. |
+| **`hybrid`** *(default for standalone runs)* | Runs both `worker` and `manager` loops in a single pod. |
+
+### 2. Complete Appliance Environment & CLI Flags Reference
+
+| Env Variable | CLI Flag | Default | Purpose |
+|---|---|---|---|
+| `TENANT_ID` | `-tenant-id` | `tenant-acme` | Tenant that owns this appliance pod |
+| `APPLIANCE_ID` | `-appliance-id` | `app-<role>-<host>` | Unique appliance ID registered with `configuration-backend` |
+| `APPLIANCE_NAME` | `-appliance-name` | `Appliance <id>` | Human-readable name shown in the SOC UI |
+| `APPLIANCE_ROLE` | `-role` | `hybrid` | `worker` \| `manager` \| `hybrid` |
+| `MAX_CAMERAS` | `-max-cameras` | `40` | Maximum concurrent RTSP camera workers per pod |
+| `CONFIG_BACKEND_URL` | `-config-backend-url` | `http://localhost:8001` | Control-plane base URL (`https://...run.app` for GCP) |
+| `INFERENCE_BACKEND_URL` | `-inference-backend-url` | `http://localhost:8000` | Inference base URL (`https://...run.app` for GCP) |
+| `API_KEY` | `-api-key` | `acme-dev-api-key` | Tenant-scoped (or internal) key sent in `X-API-Key` header |
+| `UPLOAD_MODE` | `-upload-mode` | `http` (`gcs_signed_url` in `docker-compose.onprem.yml`) | `http` (multipart to `/api/v1/infer`) \| `gcs_signed_url` (signed PUT to GCS → `/api/v1/infer/uri`) |
+| `INFER_ASYNC` | `-infer-async` | `true` | `true` requests fire-and-forget `202 Accepted` (with `429`/`5xx` retry); `false` waits synchronously (`200 OK`) |
+| `POLL_INTERVAL` | `-poll-interval` | `5s` | How often workers poll `/config` (uses `ETag` / `304 Not Modified`) |
+| `HEARTBEAT_INTERVAL` | `-heartbeat-interval` | `10s` | Periodic appliance + camera health heartbeat interval |
+| `RECONCILE_INTERVAL` | `-reconcile-interval` | `10s` | Manager interval for failover detection, orphan pairing, and discovery scans |
+| `SEGMENT_DURATION` | `-segment-duration` | `5s` | Length of each recorded MP4 clip sent for motion check & inference |
+| `STALL_TIMEOUT` | `-stall-timeout` | `15s` | Time without a new MP4 segment before marking a camera `failing` & reconnecting |
+| `UPLOAD_WORKERS` | `-upload-workers` | `8` | Concurrent clip uploader goroutines |
+| `UPLOAD_QUEUE_SIZE` | `-upload-queue-size` | `64` | Bounded local clip queue (drop-oldest backpressure + temp file cleanup) |
+| `STORAGE_DIR` | `-storage-dir` | `/tmp/video-detectors-appliance` | Local scratch directory for active 5s MP4 segments |
+| `DISCOVERY_FILE` | `-discovery-file` | *(unset)* | Optional JSON manifest path watched by `manager`/`hybrid` for camera auto-discovery |
+| `FFMPEG_PATH` | `-ffmpeg-path` | `ffmpeg` | Path to the `ffmpeg` binary |
+
+### 3. Simulated Camera (`sim-camera`) Options
+
+Used by both `docker-compose.yml` and `docker-compose.onprem.yml` to publish synthetic or real `.mp4` RTSP feeds into MediaMTX:
+
+| Env / Flag | Default | Values / Purpose |
+|---|---|---|
+| `SIM_CAMERA_MODE` / `-mode` | `static` | `static` (flat gray — triggers stagnant drop), `moving` (`testsrc2` continuous motion), `alternating` (10s static / 10s moving), `file` (loops a real local `.mp4` via `-input`) |
+| `-input` | *(empty)* | Path to local `.mp4` file (required when `-mode=file`) |
+| `-rtsp-url` | `rtsp://localhost:8554/sim-cam` | MediaMTX publish URL |
+| `-resolution` / `-fps` | `640x360` / `10` | Synthetic stream geometry and frame rate |
+| `-write-discovery-file` | *(empty)* | Writes camera entry to JSON manifest so `appliance-manager` auto-discovers it |
+
+### 4. Common Appliance Recipes
+
+```bash
+# On-prem Mac connected to GCP using direct GCS bucket upload + async 202 (recommended)
+UPLOAD_MODE=gcs_signed_url INFER_ASYNC=true \
+  docker compose -f docker-compose.onprem.yml --env-file .env.onprem up --build
+
+# Roll back on-prem Mac to direct HTTP multipart + synchronous 200 OK
+UPLOAD_MODE=http INFER_ASYNC=false \
+  docker compose -f docker-compose.onprem.yml --env-file .env.onprem up --build
+
+# Watch stagnant filtering vs active motion live with alternating camera
+SIM_CAMERA_MODE=alternating \
+  docker compose -f docker-compose.onprem.yml --env-file .env.onprem up --build
 ```
 
 ## Quick Start (Docker Compose)

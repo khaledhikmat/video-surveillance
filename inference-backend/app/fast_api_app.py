@@ -16,8 +16,10 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hmac
+import json
 import logging
 import mimetypes
 import os
@@ -25,27 +27,37 @@ import re
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from a2a.server.tasks import InMemoryTaskStore
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 from google.adk.cli.fast_api import get_fast_api_app
 from google.adk.runners import Runner
 from google.genai import types
 
 from app.app_utils import services
 from app.app_utils.a2a import attach_a2a_routes
-from app.config import get_settings
+from app.config import get_settings, parse_infer_mode
+from app.queue import InferenceJobQueue, QueueFullError
 from app.schemas import (
     ClearOrSkippedOutput,
     EvidenceCaptureOutput,
+    InferJobStatusResponse,
     InferResponse,
+    InferUriRequest,
     InferenceInput,
     ReviewDecisionRequest,
     ReviewDecisionResponse,
+    SignedUploadRequest,
+    SignedUploadResponse,
     WebhookDispatchSummary,
+)
+from app.tools import (
+    generate_gcs_signed_upload_url,
+    parse_gcs_uri,
+    upload_ingest_clip,
 )
 
 load_dotenv()
@@ -93,6 +105,19 @@ def _get_runner(request: Request) -> Runner:
     return runner
 
 
+def _get_job_queue(request: Request) -> InferenceJobQueue:
+    queue: InferenceJobQueue | None = getattr(request.app.state, "job_queue", None)
+    if queue is not None:
+        return queue
+    settings = get_settings()
+    queue = InferenceJobQueue(
+        max_size=settings.infer_queue_max_size,
+        worker_count=settings.infer_workers,
+    )
+    request.app.state.job_queue = queue
+    return queue
+
+
 @contextlib.asynccontextmanager
 async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
     from app.agent import app as adk_app
@@ -109,6 +134,14 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
     )
     fastapi_app.state.runner = runner
     fastapi_app.state.agent_app_name = adk_app.name
+
+    job_queue = InferenceJobQueue(
+        max_size=settings.infer_queue_max_size,
+        worker_count=settings.infer_workers,
+    )
+    await job_queue.start()
+    fastapi_app.state.job_queue = job_queue
+
     await attach_a2a_routes(
         fastapi_app,
         agent=root_agent,
@@ -116,7 +149,10 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         task_store=InMemoryTaskStore(),
         rpc_path=f"/a2a/{adk_app.name}",
     )
-    yield
+    try:
+        yield
+    finally:
+        await job_queue.stop()
 
 
 app: FastAPI = get_fast_api_app(
@@ -134,14 +170,24 @@ app.description = "Video threat-detection inference service powered by Google AD
 
 @app.get("/api/v1/health")
 @app.get("/health")
-async def health() -> dict[str, Any]:
+async def health(request: Request) -> dict[str, Any]:
     settings = get_settings()
+    queue: InferenceJobQueue | None = getattr(request.app.state, "job_queue", None)
     return {
         "status": "ok",
         "model": settings.detector_model,
         "description_model": settings.description_model,
         "description_mode": settings.description_mode,
         "detection_execution_mode": settings.detection_execution_mode,
+        "infer_default_mode": settings.infer_default_mode,
+        "infer_queue_backend": settings.infer_queue_backend,
+        "queue_depth": queue.depth if queue is not None else 0,
+        "ingest_bucket": settings.ingest_bucket,
+        "media_input_strategy": (
+            "vertex_gcs_uri"
+            if (settings.use_vertex_ai and settings.ingest_bucket)
+            else "inline_bytes"
+        ),
         "mock_mode": settings.mock_inference,
     }
 
@@ -174,6 +220,152 @@ async def _authorize_infer_caller(
     raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
 
 
+async def _execute_inference_workflow(
+    runner: Runner,
+    workflow_input: InferenceInput,
+) -> InferResponse:
+    """Runs the ADK video_detection_workflow synchronously and maps its terminal or paused output."""
+    adk_session_id = f"infer-{uuid.uuid4().hex}"
+    user_msg = types.Content(
+        role="user",
+        parts=[types.Part.from_text(text=workflow_input.model_dump_json())],
+    )
+
+    pending_evidence: EvidenceCaptureOutput | None = None
+    paused_interrupt_id: str | None = None
+    paused_invocation_id: str | None = None
+    clear_or_skipped: ClearOrSkippedOutput | None = None
+    last_error: str | None = None
+
+    async for event in runner.run_async(
+        user_id=ADK_USER_ID,
+        session_id=adk_session_id,
+        new_message=user_msg,
+    ):
+        if event.error_message:
+            last_error = f"{event.error_code or 'ERROR'}: {event.error_message}"
+
+        if event.long_running_tool_ids:
+            paused_invocation_id = event.invocation_id
+            paused_interrupt_id = next(iter(event.long_running_tool_ids))
+            if event.content and event.content.parts:
+                for part in event.content.parts:
+                    if part.function_call and part.function_call.args:
+                        payload = part.function_call.args.get("payload")
+                        if isinstance(payload, dict):
+                            pending_evidence = EvidenceCaptureOutput.model_validate(payload)
+
+        if isinstance(event.output, dict):
+            if (
+                "detection_id" in event.output
+                and "interrupt_id" in event.output
+                and "frame_url" in event.output
+                and "detection" in event.output
+            ):
+                pending_evidence = EvidenceCaptureOutput.model_validate(event.output)
+            elif event.output.get("status") in {"clear", "skipped"}:
+                clear_or_skipped = ClearOrSkippedOutput.model_validate(event.output)
+
+    if paused_interrupt_id and pending_evidence is not None:
+        return InferResponse(
+            status="pending_review",
+            detection_id=pending_evidence.detection_id,
+            detector_key=pending_evidence.detection.detector_key,
+            confidence=pending_evidence.detection.confidence,
+            aborted_early=pending_evidence.aborted_early,
+            execution_mode=pending_evidence.execution_mode,
+            matched_detections=pending_evidence.matched_detections or [pending_evidence.detection],
+            frame_url=pending_evidence.frame_url,
+            clip_url=pending_evidence.clip_url,
+            clip_gcs_uri=workflow_input.clip_gcs_uri,
+            summary=pending_evidence.detection.summary,
+            description=pending_evidence.description or None,
+            description_mode=pending_evidence.description_mode,
+            adk_session_id=adk_session_id,
+            adk_invocation_id=paused_invocation_id or pending_evidence.adk_invocation_id,
+            interrupt_id=paused_interrupt_id,
+        )
+
+    if last_error and clear_or_skipped is None:
+        raise RuntimeError(f"Workflow execution error: {last_error}")
+
+    clip_url = (
+        f"/api/v1/evidence/{workflow_input.clip_filename}"
+        if workflow_input.clip_filename
+        else None
+    )
+    if clear_or_skipped is not None:
+        clear_summary = " | ".join(
+            f"{r.detector_key} ({r.confidence:.0%}): {r.summary}"
+            for r in clear_or_skipped.all_results
+            if r.summary
+        ) or None
+        return InferResponse(
+            status=clear_or_skipped.status,
+            aborted_early=clear_or_skipped.aborted_early,
+            clip_url=clip_url,
+            clip_gcs_uri=workflow_input.clip_gcs_uri,
+            summary=clear_summary,
+            reason=clear_or_skipped.reason,
+            adk_session_id=adk_session_id,
+        )
+
+    return InferResponse(
+        status="clear",
+        clip_url=clip_url,
+        clip_gcs_uri=workflow_input.clip_gcs_uri,
+        adk_session_id=adk_session_id,
+    )
+
+
+async def _dispatch_inference(
+    request: Request,
+    workflow_input: InferenceInput,
+    requested_mode: str | None,
+) -> Response | InferResponse:
+    """Runs workflow synchronously (200 OK) or enqueues asynchronously (202 Accepted)."""
+    settings = get_settings()
+    effective_mode = (
+        parse_infer_mode(requested_mode, default=settings.infer_default_mode)
+        if requested_mode
+        else settings.infer_default_mode
+    )
+    runner = _get_runner(request)
+
+    if effective_mode == "async":
+        queue = _get_job_queue(request)
+        try:
+            job = await queue.enqueue(
+                workflow_input,
+                lambda inp: _execute_inference_workflow(runner, inp),
+            )
+        except QueueFullError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail=str(exc),
+                headers={"Retry-After": "5"},
+            ) from exc
+        except Exception as exc:
+            logger.exception("Failed to enqueue async inference job")
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        accepted = InferResponse(
+            status="accepted",
+            job_id=job.job_id,
+            status_url=f"/api/v1/infer/jobs/{job.job_id}",
+            clip_gcs_uri=workflow_input.clip_gcs_uri,
+        )
+        return JSONResponse(status_code=202, content=accepted.model_dump())
+
+    try:
+        return await _execute_inference_workflow(runner, workflow_input)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Workflow execution failed for camera=%s", workflow_input.camera_id)
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
 @app.post(
     "/api/v1/infer",
     response_model=InferResponse,
@@ -185,9 +377,11 @@ async def infer_clip(
     camera_id: str = Form(...),
     appliance_id: str = Form("manual-upload"),
     captured_at: str | None = Form(None),
+    form_mode: str | None = Form(None, alias="mode"),
+    query_mode: Literal["sync", "async"] | None = Query(default=None, alias="mode"),
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
-) -> InferResponse:
-    """Ingests a 5-second MP4 clip and runs the ADK video_detection_workflow."""
+) -> Response | InferResponse:
+    """Ingests a 5-second MP4 clip over HTTP multipart and runs sync (200) or async (202) inference."""
     await _authorize_infer_caller(x_api_key, tenant_id)
     settings = get_settings()
     settings.evidence_dir.mkdir(parents=True, exist_ok=True)
@@ -205,104 +399,182 @@ async def infer_clip(
         raise HTTPException(status_code=400, detail="Uploaded clip file is empty")
     clip_path.write_bytes(clip_bytes)
 
+    requested_mode = query_mode or form_mode
+    effective_mode = (
+        parse_infer_mode(requested_mode, default=settings.infer_default_mode)
+        if requested_mode
+        else settings.infer_default_mode
+    )
+
+    clip_gcs_uri: str | None = None
+    # When dispatching via Cloud Tasks or using Vertex AI with INGEST_BUCKET,
+    # stage the clip in GCS so remote workers / Vertex Part.from_uri can read it directly.
+    if settings.ingest_bucket and (
+        (effective_mode == "async" and settings.infer_queue_backend == "cloud_tasks")
+        or (settings.use_vertex_ai and not settings.mock_inference)
+    ):
+        clip_gcs_uri = await upload_ingest_clip(
+            clip_path,
+            tenant_id=tenant_id,
+            camera_id=camera_id,
+            filename=clip_filename,
+        )
+
     workflow_input = InferenceInput(
         tenant_id=tenant_id,
         camera_id=camera_id,
         appliance_id=appliance_id,
         clip_path=str(clip_path),
         clip_filename=clip_filename,
+        clip_gcs_uri=clip_gcs_uri,
         captured_at=captured_at,
     )
+    return await _dispatch_inference(request, workflow_input, requested_mode)
 
-    runner = _get_runner(request)
-    adk_session_id = f"infer-{uuid.uuid4().hex}"
-    user_msg = types.Content(
-        role="user",
-        parts=[types.Part.from_text(text=workflow_input.model_dump_json())],
-    )
 
-    pending_evidence: EvidenceCaptureOutput | None = None
-    paused_interrupt_id: str | None = None
-    paused_invocation_id: str | None = None
-    clear_or_skipped: ClearOrSkippedOutput | None = None
-    last_error: str | None = None
-
+@app.post(
+    "/api/v1/uploads/sign",
+    response_model=SignedUploadResponse,
+)
+async def sign_gcs_upload(
+    body: SignedUploadRequest,
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+) -> SignedUploadResponse:
+    """Mints a short-lived V4 GCS signed PUT URL so appliances upload MP4 clips directly to GCS."""
+    await _authorize_infer_caller(x_api_key, body.tenant_id)
     try:
-        async for event in runner.run_async(
-            user_id=ADK_USER_ID,
-            session_id=adk_session_id,
-            new_message=user_msg,
-        ):
-            if event.error_message:
-                last_error = f"{event.error_code or 'ERROR'}: {event.error_message}"
-
-            if event.long_running_tool_ids:
-                paused_invocation_id = event.invocation_id
-                paused_interrupt_id = next(iter(event.long_running_tool_ids))
-                if event.content and event.content.parts:
-                    for part in event.content.parts:
-                        if part.function_call and part.function_call.args:
-                            payload = part.function_call.args.get("payload")
-                            if isinstance(payload, dict):
-                                pending_evidence = EvidenceCaptureOutput.model_validate(payload)
-
-            if isinstance(event.output, dict):
-                if (
-                    "detection_id" in event.output
-                    and "interrupt_id" in event.output
-                    and "frame_url" in event.output
-                    and "detection" in event.output
-                ):
-                    pending_evidence = EvidenceCaptureOutput.model_validate(event.output)
-                elif event.output.get("status") in {"clear", "skipped"}:
-                    clear_or_skipped = ClearOrSkippedOutput.model_validate(event.output)
-    except HTTPException:
-        raise
+        return await generate_gcs_signed_upload_url(
+            tenant_id=body.tenant_id,
+            camera_id=body.camera_id,
+            filename=body.filename,
+            content_type=body.content_type,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
-        logger.exception("Workflow execution failed for camera=%s", camera_id)
+        logger.exception("Failed to generate GCS signed upload URL")
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    if paused_interrupt_id and pending_evidence is not None:
-        return InferResponse(
-            status="pending_review",
-            detection_id=pending_evidence.detection_id,
-            detector_key=pending_evidence.detection.detector_key,
-            confidence=pending_evidence.detection.confidence,
-            aborted_early=pending_evidence.aborted_early,
-            execution_mode=pending_evidence.execution_mode,
-            matched_detections=pending_evidence.matched_detections or [pending_evidence.detection],
-            frame_url=pending_evidence.frame_url,
-            clip_url=pending_evidence.clip_url,
-            summary=pending_evidence.detection.summary,
-            description=pending_evidence.description or None,
-            description_mode=pending_evidence.description_mode,
-            adk_session_id=adk_session_id,
-            adk_invocation_id=paused_invocation_id or pending_evidence.adk_invocation_id,
-            interrupt_id=paused_interrupt_id,
+
+@app.post(
+    "/api/v1/infer/uri",
+    response_model=InferResponse,
+)
+async def infer_clip_by_uri(
+    body: InferUriRequest,
+    request: Request,
+    query_mode: Literal["sync", "async"] | None = Query(default=None, alias="mode"),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+) -> Response | InferResponse:
+    """Triggers sync (200) or async (202) inference on a clip already uploaded to GCS (gs://...)."""
+    await _authorize_infer_caller(x_api_key, body.tenant_id)
+    try:
+        _, blob_name = parse_gcs_uri(body.gcs_uri)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    clip_filename = Path(blob_name).name or f"clip_{uuid.uuid4().hex[:10]}.mp4"
+    workflow_input = InferenceInput(
+        tenant_id=body.tenant_id,
+        camera_id=body.camera_id,
+        appliance_id=body.appliance_id,
+        clip_path="",
+        clip_filename=clip_filename,
+        clip_gcs_uri=body.gcs_uri,
+        captured_at=body.captured_at,
+    )
+    return await _dispatch_inference(request, workflow_input, query_mode or body.mode)
+
+
+@app.post(
+    "/api/v1/infer/gcs-event",
+    status_code=202,
+    response_model=InferResponse,
+    dependencies=[Depends(_require_api_key)],
+)
+async def infer_from_gcs_event(
+    request: Request,
+) -> Response | InferResponse:
+    """Accepts GCS Eventarc CloudEvents or Pub/Sub push notifications for uploaded ingest clips.
+
+    Expects object paths structured as: ``{ingest_gcs_prefix}/{tenant_id}/{camera_id}/{filename}``.
+    """
+    raw_body = await request.json()
+    payload = raw_body
+    # Unwrap Pub/Sub push envelope if present
+    if isinstance(raw_body, dict) and isinstance(raw_body.get("message"), dict):
+        data_b64 = raw_body["message"].get("data")
+        if data_b64:
+            payload = json.loads(base64.b64decode(data_b64).decode("utf-8"))
+
+    bucket = str(payload.get("bucket") or "")
+    blob_name = str(payload.get("name") or "")
+    if not bucket or not blob_name:
+        raise HTTPException(status_code=400, detail="GCS event missing 'bucket' or 'name'")
+
+    parts = [p for p in blob_name.strip("/").split("/") if p]
+    settings = get_settings()
+    if len(parts) < 4 or parts[0] != settings.ingest_gcs_prefix:
+        return JSONResponse(
+            status_code=200,
+            content=InferResponse(
+                status="skipped",
+                reason=f"ignored_non_ingest_object:{blob_name}",
+            ).model_dump(),
         )
 
-    if last_error and clear_or_skipped is None:
-        raise HTTPException(status_code=502, detail=f"Workflow execution error: {last_error}")
+    tenant_id, camera_id, clip_filename = parts[1], parts[2], parts[-1]
+    gcs_uri = f"gs://{bucket}/{blob_name}"
+    workflow_input = InferenceInput(
+        tenant_id=tenant_id,
+        camera_id=camera_id,
+        appliance_id="gcs-event",
+        clip_path="",
+        clip_filename=clip_filename,
+        clip_gcs_uri=gcs_uri,
+        captured_at=payload.get("timeCreated"),
+    )
+    return await _dispatch_inference(request, workflow_input, "async")
 
-    if clear_or_skipped is not None:
-        clear_summary = " | ".join(
-            f"{r.detector_key} ({r.confidence:.0%}): {r.summary}"
-            for r in clear_or_skipped.all_results
-            if r.summary
-        ) or None
-        return InferResponse(
-            status=clear_or_skipped.status,
-            aborted_early=clear_or_skipped.aborted_early,
-            clip_url=f"/api/v1/evidence/{clip_filename}",
-            summary=clear_summary,
-            reason=clear_or_skipped.reason,
-            adk_session_id=adk_session_id,
-        )
 
-    return InferResponse(
-        status="clear",
-        clip_url=f"/api/v1/evidence/{clip_filename}",
-        adk_session_id=adk_session_id,
+@app.get(
+    "/api/v1/infer/jobs/{job_id}",
+    response_model=InferJobStatusResponse,
+)
+async def get_infer_job_status(
+    job_id: str,
+    request: Request,
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+) -> InferJobStatusResponse:
+    """Returns live status and result for a queued/completed 202 Accepted inference job."""
+    queue = _get_job_queue(request)
+    job = queue.get_job(job_id)
+    if job is None:
+        # Validate auth before confirming non-existence to prevent unauthenticated probing
+        _require_api_key(x_api_key)
+        raise HTTPException(status_code=404, detail=f"Inference job not found: {job_id}")
+    await _authorize_infer_caller(x_api_key, job.tenant_id)
+    return job
+
+
+@app.post(
+    "/api/v1/infer/worker",
+    response_model=InferJobStatusResponse,
+    dependencies=[Depends(_require_api_key)],
+)
+async def execute_queued_worker_job(
+    request: Request,
+) -> InferJobStatusResponse:
+    """Internal Cloud Tasks worker target executing a single queued InferenceInput."""
+    body = await request.json()
+    job_id = str(body.get("job_id") or f"job-{uuid.uuid4().hex[:14]}")
+    wf_input = InferenceInput.model_validate(body.get("workflow_input") or body)
+    runner = _get_runner(request)
+    queue = _get_job_queue(request)
+    return await queue.execute_job(
+        job_id,
+        wf_input,
+        lambda inp: _execute_inference_workflow(runner, inp),
     )
 
 

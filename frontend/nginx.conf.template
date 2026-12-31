@@ -7,7 +7,7 @@ server {
 
     client_max_body_size 50M;
 
-    # Inference Backend (video uploads + captured evidence media)
+    # Inference Backend (video uploads, GCS signed upload URLs, job status, + captured evidence media)
     location /api/v1/infer {
         proxy_pass ${INFERENCE_BACKEND_URL};
         proxy_http_version 1.1;
@@ -18,6 +18,17 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
         ${PROXY_API_KEY_DIRECTIVE}
         proxy_read_timeout 120s;
+    }
+
+    location /api/v1/uploads/ {
+        proxy_pass ${INFERENCE_BACKEND_URL};
+        proxy_http_version 1.1;
+        proxy_ssl_server_name on;
+        proxy_set_header Host $proxy_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        ${PROXY_API_KEY_DIRECTIVE}
     }
 
     location /api/v1/evidence/ {

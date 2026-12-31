@@ -177,8 +177,16 @@ async def describe_detection_with_gemini(
     contents: list[Any] = [
         types.Part.from_bytes(data=frame_bytes, mime_type="image/jpeg"),
     ]
-    if mode == "frame_and_clip" and mp4_bytes:
-        contents.append(types.Part.from_bytes(data=mp4_bytes, mime_type="video/mp4"))
+    if mode == "frame_and_clip":
+        if settings.use_vertex_ai and evidence.clip_gcs_uri:
+            contents.append(
+                types.Part.from_uri(
+                    file_uri=evidence.clip_gcs_uri,
+                    mime_type="video/mp4",
+                )
+            )
+        elif mp4_bytes:
+            contents.append(types.Part.from_bytes(data=mp4_bytes, mime_type="video/mp4"))
     contents.append(prompt)
 
     response = await client.aio.models.generate_content(

@@ -31,6 +31,8 @@ func main() {
 		"name", cfg.ApplianceName,
 		"role", cfg.Role,
 		"max_cameras", cfg.MaxCameras,
+		"upload_mode", cfg.UploadMode,
+		"infer_async", cfg.InferAsync,
 		"config_backend", cfg.ConfigBackendURL,
 		"inference_backend", cfg.InferenceBackendURL,
 	)
@@ -40,6 +42,8 @@ func main() {
 
 	configClient := client.NewConfigClient(cfg.ConfigBackendURL, cfg.APIKey, nil)
 	inferenceClient := client.NewInferenceClient(cfg.InferenceBackendURL, cfg.APIKey, nil)
+	inferenceClient.SetUploadMode(cfg.UploadMode)
+	inferenceClient.SetInferAsync(cfg.InferAsync)
 
 	regResp, err := registerWithRetry(ctx, configClient, cfg, logger)
 	if err != nil {

@@ -8,19 +8,27 @@ import hashlib
 import hmac
 import json
 import logging
-from collections.abc import Callable
+import re
+import uuid
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 import httpx
 
 from app.config import get_settings
-from app.schemas import CameraInferenceConfig, WebhookDeliveryRecord
+from app.schemas import CameraInferenceConfig, SignedUploadResponse, WebhookDeliveryRecord
 
 logger = logging.getLogger(__name__)
 
 HttpClientFactory = Callable[[], httpx.AsyncClient]
+GcsSignerCallable = Callable[[str, str, str, str], Awaitable[SignedUploadResponse]]
+GcsDownloaderCallable = Callable[[str, Path], Awaitable[Path]]
+
 _http_client_factory: HttpClientFactory | None = None
+_gcs_signer_override: GcsSignerCallable | None = None
+_gcs_downloader_override: GcsDownloaderCallable | None = None
+_SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def set_http_client_factory(factory: HttpClientFactory | None) -> None:
@@ -32,6 +40,24 @@ def set_http_client_factory(factory: HttpClientFactory | None) -> None:
 def reset_http_client_factory() -> None:
     """Restores the default httpx.AsyncClient factory."""
     set_http_client_factory(None)
+
+
+def set_gcs_signer_override(fn: GcsSignerCallable | None) -> None:
+    """Allows tests to inject a mock GCS signed-URL generator."""
+    global _gcs_signer_override
+    _gcs_signer_override = fn
+
+
+def set_gcs_downloader_override(fn: GcsDownloaderCallable | None) -> None:
+    """Allows tests to inject a mock gs:// clip downloader."""
+    global _gcs_downloader_override
+    _gcs_downloader_override = fn
+
+
+def reset_gcs_overrides() -> None:
+    """Restores default GCS signing and download implementations."""
+    set_gcs_signer_override(None)
+    set_gcs_downloader_override(None)
 
 
 def _make_http_client() -> httpx.AsyncClient:
@@ -211,6 +237,151 @@ async def download_evidence_bytes(filename: str) -> tuple[bytes, str] | None:
         return data, ctype
 
     return await asyncio.to_thread(_download)
+
+
+def parse_gcs_uri(gcs_uri: str) -> tuple[str, str]:
+    """Parses a gs://bucket/blob/path URI into (bucket, blob_name)."""
+    raw = (gcs_uri or "").strip()
+    if not raw.startswith("gs://"):
+        raise ValueError(f"Invalid GCS URI (must start with gs://): {gcs_uri!r}")
+    rest = raw[5:]
+    if "/" not in rest:
+        raise ValueError(f"Invalid GCS URI (missing object path): {gcs_uri!r}")
+    bucket, blob_name = rest.split("/", 1)
+    if not bucket or not blob_name:
+        raise ValueError(f"Invalid GCS URI: {gcs_uri!r}")
+    return bucket, blob_name
+
+
+def _sanitize_gcs_segment(value: str, fallback: str) -> str:
+    cleaned = _SAFE_SEGMENT_RE.sub("_", (value or "").strip()).strip("._")
+    return cleaned[:80] or fallback
+
+
+async def generate_gcs_signed_upload_url(
+    *,
+    tenant_id: str,
+    camera_id: str,
+    filename: str = "clip.mp4",
+    content_type: str = "video/mp4",
+) -> SignedUploadResponse:
+    """Mints a short-lived V4 GCS signed PUT URL for direct appliance upload.
+
+    Supports both local service-account key credentials and keyless Cloud Run ADC
+    (via IAM signBlob using service_account_email + access_token).
+    """
+    if _gcs_signer_override is not None:
+        return await _gcs_signer_override(tenant_id, camera_id, filename, content_type)
+
+    settings = get_settings()
+    if not settings.ingest_bucket:
+        raise RuntimeError(
+            "INGEST_BUCKET (or EVIDENCE_BUCKET) must be configured to mint GCS signed upload URLs."
+        )
+
+    safe_tenant = _sanitize_gcs_segment(tenant_id, "tenant")
+    safe_cam = _sanitize_gcs_segment(camera_id, "camera")
+    orig = Path(filename or "clip.mp4").name
+    safe_stem = _sanitize_gcs_segment(Path(orig).stem, "clip")[:48]
+    suffix = Path(orig).suffix.lower()
+    if suffix not in {".mp4", ".mov", ".mkv", ".webm"}:
+        suffix = ".mp4"
+    blob_name = f"{settings.ingest_gcs_prefix}/{safe_tenant}/{safe_cam}/{safe_stem}_{uuid.uuid4().hex[:12]}{suffix}"
+    bucket_name = settings.ingest_bucket
+    expires_sec = settings.signed_url_ttl_sec
+
+    def _sign() -> str:
+        import google.auth
+        from google.auth.transport.requests import Request as GoogleAuthRequest
+
+        client = _get_gcs_client()
+        bucket = client.bucket(bucket_name)
+        blob = bucket.blob(blob_name)
+
+        kwargs: dict[str, Any] = {
+            "version": "v4",
+            "expiration": datetime.timedelta(seconds=expires_sec),
+            "method": "PUT",
+            "content_type": content_type,
+        }
+
+        # On Cloud Run / GCE metadata ADC, credentials lack a local private key;
+        # pass service_account_email + access_token so google-cloud-storage uses IAM signBlob.
+        credentials, _ = google.auth.default(
+            scopes=["https://www.googleapis.com/auth/cloud-platform"]
+        )
+        if not hasattr(credentials, "sign_bytes"):
+            credentials.refresh(GoogleAuthRequest())
+            sa_email = settings.gcs_signing_service_account or getattr(
+                credentials, "service_account_email", None
+            )
+            if not sa_email:
+                raise RuntimeError(
+                    "Unable to determine service account email for keyless GCS V4 signing. "
+                    "Set GCS_SIGNING_SERVICE_ACCOUNT."
+                )
+            kwargs["service_account_email"] = sa_email
+            kwargs["access_token"] = credentials.token
+
+        return blob.generate_signed_url(**kwargs)
+
+    upload_url = await asyncio.to_thread(_sign)
+    return SignedUploadResponse(
+        upload_url=upload_url,
+        gcs_uri=f"gs://{bucket_name}/{blob_name}",
+        bucket=bucket_name,
+        blob_name=blob_name,
+        method="PUT",
+        content_type=content_type,
+        expires_in_sec=expires_sec,
+    )
+
+
+async def download_gcs_uri_to_file(gcs_uri: str, local_path: Path) -> Path:
+    """Downloads a gs://bucket/object clip to local_path."""
+    if _gcs_downloader_override is not None:
+        return await _gcs_downloader_override(gcs_uri, local_path)
+
+    bucket_name, blob_name = parse_gcs_uri(gcs_uri)
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _download_to_file() -> None:
+        client = _get_gcs_client()
+        bucket = client.bucket(bucket_name)
+        blob = bucket.blob(blob_name)
+        blob.download_to_filename(str(local_path))
+
+    await asyncio.to_thread(_download_to_file)
+    logger.info("Downloaded %s -> %s", gcs_uri, local_path)
+    return local_path
+
+
+async def upload_ingest_clip(
+    local_path: Path,
+    *,
+    tenant_id: str,
+    camera_id: str,
+    filename: str,
+) -> str | None:
+    """Uploads a local MP4 clip to INGEST_BUCKET (if configured) and returns its gs:// URI."""
+    settings = get_settings()
+    if not settings.ingest_bucket or not local_path.is_file():
+        return None
+    safe_tenant = _sanitize_gcs_segment(tenant_id, "tenant")
+    safe_cam = _sanitize_gcs_segment(camera_id, "camera")
+    blob_name = f"{settings.ingest_gcs_prefix}/{safe_tenant}/{safe_cam}/{filename}"
+    bucket_name = settings.ingest_bucket
+
+    def _upload() -> None:
+        client = _get_gcs_client()
+        bucket = client.bucket(bucket_name)
+        blob = bucket.blob(blob_name)
+        blob.upload_from_filename(str(local_path), content_type="video/mp4")
+
+    await asyncio.to_thread(_upload)
+    gcs_uri = f"gs://{bucket_name}/{blob_name}"
+    logger.info("Uploaded ingest clip to %s", gcs_uri)
+    return gcs_uri
 
 
 async def register_pending_detection(payload: dict[str, Any]) -> dict[str, Any]:

@@ -13,6 +13,8 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 DescriptionMode = Literal["frame_only", "frame_and_clip", "disabled"]
 DetectionExecutionMode = Literal["respect_detector", "no_abort", "abort_on_first"]
+InferExecutionMode = Literal["sync", "async"]
+InferQueueBackend = Literal["memory", "cloud_tasks"]
 
 _DESCRIPTION_MODE_ALIASES: dict[str, DescriptionMode] = {
     "frame_only": "frame_only",
@@ -91,12 +93,49 @@ def parse_detection_execution_mode(
     return default
 
 
+def parse_infer_mode(
+    value: str | None,
+    default: InferExecutionMode = "sync",
+) -> InferExecutionMode:
+    """Normalizes INFER_DEFAULT_MODE into 'sync' or 'async'."""
+    if value is None or not value.strip():
+        return default
+    normalized = value.strip().lower()
+    if normalized in {"async", "background", "queued", "queue", "202", "true", "1"}:
+        return "async"
+    if normalized in {"sync", "synchronous", "inline", "false", "0"}:
+        return "sync"
+    logger.warning("Unknown INFER_DEFAULT_MODE=%r; falling back to %r", value, default)
+    return default
+
+
+def parse_queue_backend(
+    value: str | None,
+    default: InferQueueBackend = "memory",
+) -> InferQueueBackend:
+    """Normalizes INFER_QUEUE_BACKEND into 'memory' or 'cloud_tasks'."""
+    if value is None or not value.strip():
+        return default
+    normalized = value.strip().lower()
+    if normalized in {"cloud_tasks", "cloudtasks", "tasks"}:
+        return "cloud_tasks"
+    if normalized in {"memory", "in_memory", "local", "asyncio"}:
+        return "memory"
+    logger.warning("Unknown INFER_QUEUE_BACKEND=%r; falling back to %r", value, default)
+    return default
+
+
 @dataclass(frozen=True)
 class Settings:
     detector_model: str
     description_model: str
     description_mode: DescriptionMode
     detection_execution_mode: DetectionExecutionMode
+    infer_default_mode: InferExecutionMode
+    infer_queue_backend: InferQueueBackend
+    infer_workers: int
+    infer_queue_max_size: int
+    cloud_tasks_queue: str | None
     gemini_api_key: str | None
     use_vertex_ai: bool
     gcp_project: str | None
@@ -106,6 +145,10 @@ class Settings:
     evidence_dir: Path
     evidence_bucket: str | None
     evidence_gcs_prefix: str
+    ingest_bucket: str | None
+    ingest_gcs_prefix: str
+    signed_url_ttl_sec: int
+    gcs_signing_service_account: str | None
     public_base_url: str
     mock_inference: bool
     mock_trigger_detector: str | None
@@ -123,6 +166,8 @@ def get_settings() -> Settings:
 
     detector_model = os.getenv("DETECTOR_MODEL", "gemini-helium")
     description_model = (os.getenv("DESCRIPTION_MODEL") or "").strip() or detector_model
+    evidence_bucket = (os.getenv("EVIDENCE_BUCKET") or "").strip() or None
+    ingest_bucket = (os.getenv("INGEST_BUCKET") or "").strip() or evidence_bucket
 
     return Settings(
         detector_model=detector_model,
@@ -132,6 +177,11 @@ def get_settings() -> Settings:
             os.getenv("DETECTION_EXECUTION_MODE"),
             default="respect_detector",
         ),
+        infer_default_mode=parse_infer_mode(os.getenv("INFER_DEFAULT_MODE"), default="sync"),
+        infer_queue_backend=parse_queue_backend(os.getenv("INFER_QUEUE_BACKEND"), default="memory"),
+        infer_workers=max(1, int(os.getenv("INFER_WORKERS", "4"))),
+        infer_queue_max_size=max(1, int(os.getenv("INFER_QUEUE_MAX_SIZE", "128"))),
+        cloud_tasks_queue=(os.getenv("CLOUD_TASKS_QUEUE") or "").strip() or None,
         gemini_api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"),
         use_vertex_ai=_parse_bool(os.getenv("GOOGLE_GENAI_USE_VERTEXAI"), default=False),
         gcp_project=os.getenv("GOOGLE_CLOUD_PROJECT"),
@@ -139,8 +189,12 @@ def get_settings() -> Settings:
         config_backend_url=os.getenv("CONFIG_BACKEND_URL", "http://localhost:8001").rstrip("/"),
         internal_service_api_key=os.getenv("INTERNAL_SERVICE_API_KEY", "dev-internal-key"),
         evidence_dir=evidence_path,
-        evidence_bucket=os.getenv("EVIDENCE_BUCKET") or None,
+        evidence_bucket=evidence_bucket,
         evidence_gcs_prefix=(os.getenv("EVIDENCE_GCS_PREFIX", "evidence").strip("/") or "evidence"),
+        ingest_bucket=ingest_bucket,
+        ingest_gcs_prefix=(os.getenv("INGEST_GCS_PREFIX", "ingest").strip("/") or "ingest"),
+        signed_url_ttl_sec=max(60, int(os.getenv("SIGNED_URL_TTL_SEC", "300"))),
+        gcs_signing_service_account=(os.getenv("GCS_SIGNING_SERVICE_ACCOUNT") or "").strip() or None,
         public_base_url=os.getenv("PUBLIC_BASE_URL", "http://localhost:8000").rstrip("/"),
         mock_inference=_parse_bool(os.getenv("MOCK_INFERENCE"), default=False),
         mock_trigger_detector=os.getenv("MOCK_TRIGGER_DETECTOR") or None,

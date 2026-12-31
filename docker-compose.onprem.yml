@@ -55,6 +55,8 @@ services:
       CONFIG_BACKEND_URL: ${CONFIG_BACKEND_URL:?Set CONFIG_BACKEND_URL in .env.onprem}
       INFERENCE_BACKEND_URL: ${INFERENCE_BACKEND_URL:?Set INFERENCE_BACKEND_URL in .env.onprem}
       API_KEY: ${API_KEY:-acme-dev-api-key}
+      UPLOAD_MODE: ${UPLOAD_MODE:-gcs_signed_url}
+      INFER_ASYNC: ${INFER_ASYNC:-true}
       POLL_INTERVAL: 5s
       HEARTBEAT_INTERVAL: 10s
       SEGMENT_DURATION: 5s

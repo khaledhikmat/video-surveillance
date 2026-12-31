@@ -134,11 +134,13 @@ async def test_fastapi_e2e_infer_frame_evidence_and_review_resume(
         # 1. Health endpoint
         health_resp = await client.get("/api/v1/health")
         assert health_resp.status_code == 200
-        assert health_resp.json() == {
-            "status": "ok",
-            "model": "gemini-helium",
-            "mock_mode": True,
-        }
+        health_data = health_resp.json()
+        assert health_data["status"] == "ok"
+        assert health_data["model"] == "gemini-helium"
+        assert health_data["description_model"] == "gemini-helium"
+        assert health_data["description_mode"] == "frame_only"
+        assert health_data["detection_execution_mode"] == "respect_detector"
+        assert health_data["mock_mode"] is True
 
         # 2. Auth enforcement on /api/v1/infer
         unauth = await client.post(

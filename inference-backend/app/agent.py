@@ -46,6 +46,7 @@ from app.schemas import (
 )
 from app.tools import (
     dispatch_tenant_webhooks,
+    download_gcs_uri_to_file,
     extract_evidence_frame,
     fetch_camera_inference_config,
     register_pending_detection,
@@ -102,7 +103,11 @@ async def load_config_node(ctx: Context, node_input: Any) -> Event:
         return Event(output=skipped.model_dump(), route="skip")
 
     captured_at = parsed.captured_at or _utc_now_iso()
-    clip_filename = parsed.clip_filename or Path(parsed.clip_path).name
+    clip_filename = (
+        parsed.clip_filename
+        or (Path(parsed.clip_path).name if parsed.clip_path else "")
+        or (Path(parsed.clip_gcs_uri).name if parsed.clip_gcs_uri else "clip.mp4")
+    )
 
     if parsed.skip_remote_config and parsed.detectors is not None:
         if not parsed.detectors:
@@ -127,6 +132,7 @@ async def load_config_node(ctx: Context, node_input: Any) -> Event:
             appliance_id=parsed.appliance_id,
             clip_path=parsed.clip_path,
             clip_filename=clip_filename,
+            clip_gcs_uri=parsed.clip_gcs_uri,
             captured_at=captured_at,
             detectors=parsed.detectors,
         )
@@ -201,6 +207,7 @@ async def load_config_node(ctx: Context, node_input: Any) -> Event:
         appliance_id=parsed.appliance_id,
         clip_path=parsed.clip_path,
         clip_filename=clip_filename,
+        clip_gcs_uri=parsed.clip_gcs_uri,
         captured_at=captured_at,
         detectors=camera_cfg.detectors,
     )
@@ -256,19 +263,30 @@ async def extract_frame_node(ctx: Context, node_input: Any) -> Event:
     frame_filename = f"{detection_id}.jpg"
     frame_path = settings.evidence_dir / frame_filename
 
+    clip_filename = (
+        det_out.clip_filename
+        or (Path(det_out.clip_path).name if det_out.clip_path else "")
+        or (Path(det_out.clip_gcs_uri).name if det_out.clip_gcs_uri else f"{detection_id}.mp4")
+    )
+    local_clip_path = Path(det_out.clip_path) if det_out.clip_path else (settings.evidence_dir / clip_filename)
+    # In Vertex AI gs:// URI mode, the clip was never downloaded during clear screening;
+    # download it now only because a threat was confirmed and ffmpeg needs the frame.
+    if not local_clip_path.is_file() and det_out.clip_gcs_uri:
+        local_clip_path = settings.evidence_dir / clip_filename
+        await download_gcs_uri_to_file(det_out.clip_gcs_uri, local_clip_path)
+
     await extract_evidence_frame(
-        clip_path=det_out.clip_path,
+        clip_path=str(local_clip_path),
         timestamp_sec=winning.timestamp_sec,
         output_path=frame_path,
     )
 
     frame_url = f"/api/v1/evidence/{frame_filename}"
-    clip_filename = det_out.clip_filename or Path(det_out.clip_path).name
     clip_url = f"/api/v1/evidence/{clip_filename}"
 
     # Persist detected evidence to GCS when EVIDENCE_BUCKET is configured (Cloud Run)
     await upload_evidence_file(frame_path, frame_filename, content_type="image/jpeg")
-    await upload_evidence_file(Path(det_out.clip_path), clip_filename, content_type="video/mp4")
+    await upload_evidence_file(local_clip_path, clip_filename, content_type="video/mp4")
 
     extracted = ExtractedEvidenceOutput(
         detection_id=detection_id,
@@ -277,8 +295,9 @@ async def extract_frame_node(ctx: Context, node_input: Any) -> Event:
         camera_name=det_out.camera_name,
         camera_location=det_out.camera_location,
         appliance_id=det_out.appliance_id,
-        clip_path=det_out.clip_path,
+        clip_path=str(local_clip_path),
         clip_filename=clip_filename,
+        clip_gcs_uri=det_out.clip_gcs_uri,
         frame_path=str(frame_path),
         frame_url=frame_url,
         clip_url=clip_url,
@@ -330,7 +349,9 @@ async def describe_detection_node(ctx: Context, node_input: Any) -> Event:
             raise FileNotFoundError(f"Evidence frame missing or empty: {extracted.frame_path}")
 
         mp4_bytes: bytes | None = None
-        if mode == "frame_and_clip":
+        if mode == "frame_and_clip" and not (
+            settings.use_vertex_ai and extracted.clip_gcs_uri and not settings.mock_inference
+        ):
             clip_file = Path(extracted.clip_path)
             if clip_file.is_file():
                 mp4_bytes = clip_file.read_bytes()
@@ -391,7 +412,7 @@ async def register_review_node(ctx: Context, node_input: Any) -> Event:
         "camera_id": described.camera_id,
         "appliance_id": (
             None
-            if described.appliance_id in ("", "manual-upload")
+            if described.appliance_id in ("", "manual-upload", "gcs-event")
             else described.appliance_id
         ),
         "detector_key": winning.detector_key,

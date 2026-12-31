@@ -17,6 +17,10 @@ export default defineConfig(({ mode }) => {
           target: inferenceBackendTarget,
           changeOrigin: true,
         },
+        '/api/v1/uploads': {
+          target: inferenceBackendTarget,
+          changeOrigin: true,
+        },
         '/api/v1/evidence': {
           target: inferenceBackendTarget,
           changeOrigin: true,

@@ -149,12 +149,45 @@ type DiscoverCameraResponse struct {
 	Status      string  `json:"status"`
 }
 
-// InferResponse is returned by POST /api/v1/infer on inference-backend.
+// SignedUploadRequest is sent to POST /api/v1/uploads/sign to obtain a GCS V4 signed PUT URL.
+type SignedUploadRequest struct {
+	TenantID    string `json:"tenant_id"`
+	CameraID    string `json:"camera_id"`
+	ApplianceID string `json:"appliance_id"`
+	Filename    string `json:"filename"`
+	ContentType string `json:"content_type"`
+}
+
+// SignedUploadResponse is returned by POST /api/v1/uploads/sign.
+type SignedUploadResponse struct {
+	UploadURL    string `json:"upload_url"`
+	GCSURI       string `json:"gcs_uri"`
+	Bucket       string `json:"bucket"`
+	BlobName     string `json:"blob_name"`
+	Method       string `json:"method"`
+	ContentType  string `json:"content_type"`
+	ExpiresInSec int    `json:"expires_in_sec"`
+}
+
+// InferUriRequest is sent to POST /api/v1/infer/uri after uploading directly to GCS.
+type InferUriRequest struct {
+	TenantID    string `json:"tenant_id"`
+	CameraID    string `json:"camera_id"`
+	ApplianceID string `json:"appliance_id"`
+	GCSURI      string `json:"gcs_uri"`
+	CapturedAt  string `json:"captured_at,omitempty"`
+	Mode        string `json:"mode,omitempty"`
+}
+
+// InferResponse is returned by POST /api/v1/infer and POST /api/v1/infer/uri on inference-backend.
 type InferResponse struct {
 	Status       string  `json:"status"`
+	JobID        string  `json:"job_id,omitempty"`
+	StatusURL    string  `json:"status_url,omitempty"`
 	DetectionID  string  `json:"detection_id,omitempty"`
 	DetectorKey  string  `json:"detector_key,omitempty"`
 	Confidence   float64 `json:"confidence,omitempty"`
 	AbortedEarly bool    `json:"aborted_early,omitempty"`
 	FrameURL     string  `json:"frame_url,omitempty"`
+	ClipGCSURI   string  `json:"clip_gcs_uri,omitempty"`
 }

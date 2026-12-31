@@ -51,7 +51,25 @@ After `extract_frame_node` captures the evidence JPEG, `describe_detection_node`
 
 Set `DESCRIPTION_MODEL` to use a different model for triage briefs (e.g., `gemini-4-neon` for richer narratives while keeping `DETECTOR_MODEL=gemini-helium` for fast clip screening). Leave unset to reuse `DETECTOR_MODEL`.
 
-### 3. Complete Inference Environment Reference
+### 3. Async `202 Accepted` Queue & Cloud Bucket (`gs://`) Upload Patterns
+
+Two independent levers control how clips travel from edge appliances into Gemini:
+
+#### A. Sync (`200 OK`) vs. Fire-and-Forget Async (`202 Accepted`)
+- **`INFER_DEFAULT_MODE=sync`** *(default)*: `POST /api/v1/infer` and `POST /api/v1/infer/uri` wait for Gemini + frame capture and return `200 OK` with the final result. Best for the UI **Test Clip Inference** modal.
+- **`INFER_DEFAULT_MODE=async`** (or per-request `?mode=async` / form `mode=async`, used by Go appliances via `INFER_ASYNC=true`): immediately enqueues the clip and returns **`202 Accepted`** (`{status: "accepted", job_id, status_url}`). Poll **`GET /api/v1/infer/jobs/{job_id}`** for completion, or wait for the live SSE alert if a threat triggers.
+- **Queue backends (`INFER_QUEUE_BACKEND`)**:
+  - **`memory`** *(default)*: Bounded `asyncio.Queue` (`INFER_WORKERS=4`, `INFER_QUEUE_MAX_SIZE=128`; returns `429 Too Many Requests` + `Retry-After: 5` on overflow). Cloud Run deploys with `--no-cpu-throttling` so background workers run at full CPU.
+  - **`cloud_tasks`**: Dispatches durable HTTP tasks to `CLOUD_TASKS_QUEUE` targeting `POST /api/v1/infer/worker` for horizontal Cloud Run auto-scaling and restart durability.
+
+#### B. Upload Pattern (`UPLOAD_MODE` on Go Appliance) & Vertex AI `Part.from_uri("gs://...")`
+
+| Appliance `UPLOAD_MODE` | Flow | Media Input to Gemini | Best For |
+|---|---|---|---|
+| **`http`** *(default locally)* | Appliance `POST /api/v1/infer` (multipart MP4) → `inference-backend` | Inline `Part.from_bytes` (or stages to GCS when Vertex AI + `INGEST_BUCKET` is enabled) | Local Docker Compose / quick dev |
+| **`gcs_signed_url`** *(default in `docker-compose.onprem.yml`)* | 1. Appliance calls `POST /api/v1/uploads/sign` (keyless V4 GCS signed URL)<br>2. Appliance streams `HTTP PUT` directly to GCS (bypassing Cloud Run ingress)<br>3. Appliance calls `POST /api/v1/infer/uri` with `gs://...` *(or attach GCS Eventarc → `POST /api/v1/infer/gcs-event`)* | **Vertex AI (`GOOGLE_GENAI_USE_VERTEXAI=true`)**: native **`Part.from_uri("gs://...", mime_type="video/mp4")`** — zero clip bytes downloaded on `clear` clips!<br>**AI Studio (`GEMINI_API_KEY`)**: downloads once from GCS automatically and falls back to `Part.from_bytes` | Production Cloud Run + 40-camera appliances |
+
+### 4. Complete Inference Environment Reference
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -59,15 +77,19 @@ Set `DESCRIPTION_MODEL` to use a different model for triage briefs (e.g., `gemin
 | `DETECTION_EXECUTION_MODE` | `respect_detector` | `respect_detector` \| `no_abort` \| `abort_on_first` |
 | `DESCRIPTION_MODE` | `frame_only` | `frame_only` \| `frame_and_clip` \| `disabled` |
 | `DESCRIPTION_MODEL` | *(same as `DETECTOR_MODEL`)* | Optional separate Gemini model for `describe_detection_node` |
+| `INFER_DEFAULT_MODE` | `sync` | Default `/api/v1/infer` behavior: `sync` (`200 OK`) \| `async` (`202 Accepted` + queue) |
+| `INFER_QUEUE_BACKEND` | `memory` | Async queue driver: `memory` (bounded worker pool) \| `cloud_tasks` |
+| `INFER_WORKERS` / `INFER_QUEUE_MAX_SIZE` | `4` / `128` | Concurrent background workers and queue cap (`429` when full) |
+| `GOOGLE_GENAI_USE_VERTEXAI` | `false` | `true` switches Gemini to Vertex AI and enables zero-download `Part.from_uri("gs://...")` |
+| `INGEST_BUCKET` / `EVIDENCE_BUCKET` | *(unset locally)* | GCS bucket for direct signed uploads (`ingest/...`) and durable evidence (`evidence/...`) |
 | `MOCK_INFERENCE` | `false` | `true` enables deterministic offline mock detection (no Gemini API calls; triggers on filename tokens like `firearm`, `fire`, `crowd`) |
 | `MOCK_TRIGGER_DETECTOR` | *(unset)* | In `MOCK_INFERENCE=true` mode, force a specific detector key (or `any`) to trigger on every clip |
 | `EVIDENCE_DIR` | `./data/evidence` | Local disk directory for uploaded clips and extracted JPEG frames |
-| `EVIDENCE_BUCKET` | *(unset)* | GCS bucket for durable evidence persistence on Cloud Run (falls back to `EVIDENCE_DIR` locally) |
 | `SESSION_SERVICE_URI` | `sqlite+aiosqlite:///./data/adk_sessions.db` | ADK session store locally; overridden automatically by `CLOUDSQL_INSTANCE_CONNECTION_NAME` on Cloud Run |
 | `WEBHOOK_MAX_RETRIES` | `3` | Retry attempts (exponential backoff) for confirmed webhook deliveries |
 | `OTEL_TO_CLOUD` | `false` | `true` exports ADK workflow & Gemini OpenTelemetry spans to Google Cloud Trace |
 
-### 4. Common Configuration Recipes
+### 5. Common Configuration Recipes
 
 ```bash
 # Local Docker Compose: collect all threats + rich frame+clip triage descriptions
@@ -76,10 +98,10 @@ DETECTION_EXECUTION_MODE=no_abort DESCRIPTION_MODE=frame_and_clip docker compose
 # Local Docker Compose: lowest latency / lowest cost (strict abort + no extra description call)
 DETECTION_EXECUTION_MODE=abort_on_first DESCRIPTION_MODE=disabled docker compose up --build
 
-# Cloud Run: change inference options live in ~5s (no rebuild required!)
+# Cloud Run: enable Vertex AI Part.from_uri("gs://...") + no_abort live in ~5s (no rebuild!)
 gcloud run services update video-surveillance-inference \
   --region=us-central1 --project=adk-agents-518720 \
-  --update-env-vars="DETECTION_EXECUTION_MODE=no_abort,DESCRIPTION_MODE=frame_only"
+  --update-env-vars="GOOGLE_GENAI_USE_VERTEXAI=true,DETECTION_EXECUTION_MODE=no_abort,DESCRIPTION_MODE=frame_only"
 
 # Verify live active inference settings on Cloud Run or locally
 curl -s http://localhost:8000/api/v1/health | python3 -m json.tool
@@ -167,7 +189,8 @@ The cloud control plane (`configuration-backend`, `inference-backend`, `frontend
 |---|---|---|
 | **Cloud Run Services** | `video-surveillance-ui`, `video-surveillance-config`, `video-surveillance-inference`, `video-surveillance-mock-webhook` | [Cloud Run](https://console.cloud.google.com/run?project=adk-agents-518720) |
 | **Cloud SQL PostgreSQL 15** | `video-surveillance-pg` (DBs: `video_config`, `adk_sessions`) | [Cloud SQL](https://console.cloud.google.com/sql/instances/video-surveillance-pg/overview?project=adk-agents-518720) |
-| **Cloud Storage (Evidence)** | `adk-agents-518720-video-evidence` (`evidence/*.jpg`, `*.mp4`) | [Cloud Storage](https://console.cloud.google.com/storage/browser/adk-agents-518720-video-evidence?project=adk-agents-518720) |
+| **Cloud Storage (Evidence)** | `adk-agents-518720-video-evidence` (`ingest/...`, `evidence/*.jpg`, `*.mp4`) | [Cloud Storage](https://console.cloud.google.com/storage/browser/adk-agents-518720-video-evidence?project=adk-agents-518720) |
+| **Cloud Tasks Queue** | `video-surveillance-infer-queue` (`us-central1`) | [Cloud Tasks](https://console.cloud.google.com/cloudtasks?project=adk-agents-518720) |
 | **Secret Manager** | `vs-gemini-api-key`, `vs-internal-api-key`, `vs-db-password` | [Secret Manager](https://console.cloud.google.com/security/secret-manager?project=adk-agents-518720) |
 | **Artifact Registry** | `us-central1-docker.pkg.dev/adk-agents-518720/video-surveillance` | [Artifact Registry](https://console.cloud.google.com/artifacts/docker/adk-agents-518720/us-central1/video-surveillance?project=adk-agents-518720) |
 | **Cloud Build History** | Container image builds | [Cloud Build](https://console.cloud.google.com/cloud-build/builds;region=us-central1?project=adk-agents-518720) |

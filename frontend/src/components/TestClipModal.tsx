@@ -30,6 +30,8 @@ export const TestClipModal: React.FC<TestClipModalProps> = ({
 }) => {
   const [cameraId, setCameraId] = useState<string>('');
   const [file, setFile] = useState<File | null>(null);
+  const [asyncMode, setAsyncMode] = useState(false);
+  const [jobStatusText, setJobStatusText] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<InferResponse | null>(null);
@@ -40,6 +42,7 @@ export const TestClipModal: React.FC<TestClipModalProps> = ({
       setError(null);
       setResult(null);
       setFile(null);
+      setJobStatusText(null);
     }
   }, [open]);
 
@@ -64,6 +67,7 @@ export const TestClipModal: React.FC<TestClipModalProps> = ({
     setSubmitting(true);
     setError(null);
     setResult(null);
+    setJobStatusText(null);
 
     try {
       const selectedCam = cameras.find((c) => c.id === cameraId);
@@ -72,10 +76,37 @@ export const TestClipModal: React.FC<TestClipModalProps> = ({
         tenantId,
         cameraId,
         applianceId: selectedCam?.appliance_id || 'manual-upload',
+        mode: asyncMode ? 'async' : 'sync',
       });
-      setResult(res);
-      onCompleted(res);
+
+      if (res.status === 'accepted' && res.job_id) {
+        setJobStatusText(`Accepted (202) — Job ${res.job_id} queued…`);
+        const deadline = Date.now() + 90_000;
+        let finalResult: InferResponse | null = null;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 1000));
+          const job = await api.getInferJob(res.job_id);
+          setJobStatusText(`Job ${job.job_id}: ${job.status}…`);
+          if (job.status === 'completed' && job.result) {
+            finalResult = job.result;
+            break;
+          }
+          if (job.status === 'failed') {
+            throw new Error(job.error || `Async job ${job.job_id} failed`);
+          }
+        }
+        if (!finalResult) {
+          throw new Error(`Timed out waiting for async job ${res.job_id}`);
+        }
+        setJobStatusText(null);
+        setResult(finalResult);
+        onCompleted(finalResult);
+      } else {
+        setResult(res);
+        onCompleted(res);
+      }
     } catch (err) {
+      setJobStatusText(null);
       setError(err instanceof Error ? err.message : 'Inference request failed');
     } finally {
       setSubmitting(false);
@@ -136,6 +167,27 @@ export const TestClipModal: React.FC<TestClipModalProps> = ({
             />
           </label>
         </div>
+
+        <label className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs text-slate-300">
+          <input
+            type="checkbox"
+            checked={asyncMode}
+            disabled={submitting}
+            onChange={(e) => setAsyncMode(e.target.checked)}
+            className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-indigo-500"
+          />
+          <span>
+            <strong className="text-slate-100">Async Queue Mode (202 Accepted)</strong> — enqueue in
+            background and poll job status
+          </span>
+        </label>
+
+        {jobStatusText && (
+          <div className="flex items-center gap-2 rounded-lg border border-indigo-500/40 bg-indigo-500/10 p-3 text-xs text-indigo-200">
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-indigo-400" />
+            <span className="font-mono">{jobStatusText}</span>
+          </div>
+        )}
 
         {error && (
           <div className="flex items-start gap-2 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-200">

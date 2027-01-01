@@ -40,6 +40,7 @@ class InferenceInput(BaseModel):
     clip_filename: str = ""
     clip_gcs_uri: str | None = None
     captured_at: str | None = None
+    enqueued_at: str | None = None
     camera_name: str = ""
     camera_location: str = ""
     detectors: list[DetectorSpec] | None = None
@@ -269,6 +270,25 @@ class SignedUploadResponse(BaseModel):
     expires_in_sec: int
 
 
+class UploadMetricsPayload(BaseModel):
+    """Client-measured appliance -> inference/GCS upload timing telemetry (low-cardinality)."""
+
+    upload_mode: Literal["http", "gcs_signed_url"] = "http"
+    infer_mode: Literal["sync", "async"] = "sync"
+    status: Literal["ok", "error"] = "ok"
+    sign_duration_ms: float | None = Field(default=None, ge=0.0)
+    transfer_duration_ms: float | None = Field(default=None, ge=0.0)
+    trigger_duration_ms: float | None = Field(default=None, ge=0.0)
+    total_duration_ms: float | None = Field(default=None, ge=0.0)
+    clip_bytes: int | None = Field(default=None, ge=0)
+
+
+class UploadMetricsReportRequest(UploadMetricsPayload):
+    """Request body for POST /api/v1/metrics/upload (tenant_id is used only for auth, not as a label)."""
+
+    tenant_id: str
+
+
 class InferUriRequest(BaseModel):
     """JSON trigger to analyze a 5-second MP4 already uploaded to GCS (gs://...)."""
 
@@ -278,6 +298,7 @@ class InferUriRequest(BaseModel):
     gcs_uri: str
     captured_at: str | None = None
     mode: Literal["sync", "async"] | None = None
+    upload_metrics: UploadMetricsPayload | None = None
 
 
 class InferJobStatusResponse(BaseModel):

@@ -31,6 +31,7 @@ type Config struct {
 	APIKey              string
 	UploadMode          string
 	InferAsync          bool
+	ReportUploadMetrics bool
 	PollInterval        time.Duration
 	HeartbeatInterval   time.Duration
 	ReconcileInterval   time.Duration
@@ -157,6 +158,10 @@ func LoadWithEnv(args []string, getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	reportUploadMetricsDefault, err := envBool(getenv, "REPORT_UPLOAD_METRICS", true)
+	if err != nil {
+		return Config{}, err
+	}
 
 	cfg := Config{
 		TenantID:            envString(getenv, "TENANT_ID", "tenant-acme"),
@@ -169,6 +174,7 @@ func LoadWithEnv(args []string, getenv func(string) string) (Config, error) {
 		APIKey:              envString(getenv, "API_KEY", "acme-dev-api-key"),
 		UploadMode:          uploadModeDefault,
 		InferAsync:          inferAsyncDefault,
+		ReportUploadMetrics: reportUploadMetricsDefault,
 		PollInterval:        pollDefault,
 		HeartbeatInterval:   heartbeatDefault,
 		ReconcileInterval:   reconcileDefault,
@@ -192,6 +198,7 @@ func LoadWithEnv(args []string, getenv func(string) string) (Config, error) {
 	fs.StringVar(&cfg.APIKey, "api-key", cfg.APIKey, "API key sent via X-API-Key (env: API_KEY)")
 	fs.StringVar(&cfg.UploadMode, "upload-mode", cfg.UploadMode, "Clip upload mode: http | gcs_signed_url (env: UPLOAD_MODE)")
 	fs.BoolVar(&cfg.InferAsync, "infer-async", cfg.InferAsync, "Use fire-and-forget 202 Accepted async inference (env: INFER_ASYNC)")
+	fs.BoolVar(&cfg.ReportUploadMetrics, "report-upload-metrics", cfg.ReportUploadMetrics, "Report client-side upload latency telemetry to inference-backend (env: REPORT_UPLOAD_METRICS)")
 	fs.DurationVar(&cfg.PollInterval, "poll-interval", cfg.PollInterval, "Config poll interval (env: POLL_INTERVAL)")
 	fs.DurationVar(&cfg.HeartbeatInterval, "heartbeat-interval", cfg.HeartbeatInterval, "Heartbeat interval (env: HEARTBEAT_INTERVAL)")
 	fs.DurationVar(&cfg.ReconcileInterval, "reconcile-interval", cfg.ReconcileInterval, "Manager reconcile interval (env: RECONCILE_INTERVAL)")

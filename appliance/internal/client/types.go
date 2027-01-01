@@ -169,14 +169,33 @@ type SignedUploadResponse struct {
 	ExpiresInSec int    `json:"expires_in_sec"`
 }
 
+// UploadMetricsPayload carries client-measured edge upload latency telemetry.
+type UploadMetricsPayload struct {
+	UploadMode         string   `json:"upload_mode"`
+	InferMode          string   `json:"infer_mode"`
+	Status             string   `json:"status"`
+	SignDurationMs     *float64 `json:"sign_duration_ms,omitempty"`
+	TransferDurationMs *float64 `json:"transfer_duration_ms,omitempty"`
+	TriggerDurationMs  *float64 `json:"trigger_duration_ms,omitempty"`
+	TotalDurationMs    *float64 `json:"total_duration_ms,omitempty"`
+	ClipBytes          *int64   `json:"clip_bytes,omitempty"`
+}
+
+// UploadMetricsReportRequest is sent to POST /api/v1/metrics/upload.
+type UploadMetricsReportRequest struct {
+	TenantID string `json:"tenant_id"`
+	UploadMetricsPayload
+}
+
 // InferUriRequest is sent to POST /api/v1/infer/uri after uploading directly to GCS.
 type InferUriRequest struct {
-	TenantID    string `json:"tenant_id"`
-	CameraID    string `json:"camera_id"`
-	ApplianceID string `json:"appliance_id"`
-	GCSURI      string `json:"gcs_uri"`
-	CapturedAt  string `json:"captured_at,omitempty"`
-	Mode        string `json:"mode,omitempty"`
+	TenantID      string                `json:"tenant_id"`
+	CameraID      string                `json:"camera_id"`
+	ApplianceID   string                `json:"appliance_id"`
+	GCSURI        string                `json:"gcs_uri"`
+	CapturedAt    string                `json:"captured_at,omitempty"`
+	Mode          string                `json:"mode,omitempty"`
+	UploadMetrics *UploadMetricsPayload `json:"upload_metrics,omitempty"`
 }
 
 // InferResponse is returned by POST /api/v1/infer and POST /api/v1/infer/uri on inference-backend.

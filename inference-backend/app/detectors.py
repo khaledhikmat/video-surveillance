@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from google.genai import types
 from pydantic import Field
 
 from app.config import DetectionExecutionMode, get_settings
+from app.metrics import record_detector_duration, record_node_duration
 from app.schemas import (
     DetectorResult,
     DetectorSpec,
@@ -235,23 +237,189 @@ class ParallelEarlyAbortDetectorNode(Node):
         context: ResolvedInferenceContext,
     ) -> DetectorResult:
         fn = self._resolve_detector_fn()
-        return await fn(spec, mp4_bytes, context)
+        settings = get_settings()
+        if settings.mock_inference:
+            input_mode = "mock"
+        elif settings.use_vertex_ai and context.clip_gcs_uri:
+            input_mode = "gcs_uri"
+        else:
+            input_mode = "inline"
+
+        t0 = time.perf_counter()
+        outcome = "error"
+        try:
+            result = await fn(spec, mp4_bytes, context)
+            outcome = (
+                "detected"
+                if (result.detected and result.confidence >= spec.threshold)
+                else "clear"
+            )
+            return result
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except Exception:
+            outcome = "error"
+            raise
+        finally:
+            record_detector_duration(
+                spec.key,
+                time.perf_counter() - t0,
+                model=settings.detector_model,
+                input_mode=input_mode,
+                outcome=outcome,
+            )
 
     async def run_node_impl(
         self, *, ctx: Context, node_input: Any
     ) -> AsyncGenerator[Any, None]:
-        resolved = (
-            node_input
-            if isinstance(node_input, ResolvedInferenceContext)
-            else ResolvedInferenceContext.model_validate(node_input)
-        )
-        exec_mode = self._resolve_execution_mode()
-        detectors = resolved.detectors
-        if not detectors:
+        node_t0 = time.perf_counter()
+        node_route = "clear"
+        node_status = "ok"
+        try:
+            resolved = (
+                node_input
+                if isinstance(node_input, ResolvedInferenceContext)
+                else ResolvedInferenceContext.model_validate(node_input)
+            )
+            exec_mode = self._resolve_execution_mode()
+            detectors = resolved.detectors
+            if not detectors:
+                output = ParallelDetectionOutput(
+                    triggered=False,
+                    aborted_early=False,
+                    execution_mode=exec_mode,
+                    tenant_id=resolved.tenant_id,
+                    camera_id=resolved.camera_id,
+                    camera_name=resolved.camera_name,
+                    camera_location=resolved.camera_location,
+                    appliance_id=resolved.appliance_id,
+                    clip_path=resolved.clip_path,
+                    clip_filename=resolved.clip_filename,
+                    captured_at=resolved.captured_at,
+                )
+                node_route = "clear"
+                yield Event(
+                    output=output.model_dump(),
+                    route="clear",
+                    state={"detection_output": output.model_dump()},
+                )
+                return
+
+            clip_path_str = resolved.clip_path
+            mp4_bytes = b""
+            settings = get_settings()
+            use_vertex_gcs_uri = (
+                settings.use_vertex_ai
+                and bool(resolved.clip_gcs_uri)
+                and not settings.mock_inference
+                and self.detector_fn is None
+                and _detector_override is None
+            )
+            if not use_vertex_gcs_uri:
+                clip_file = Path(clip_path_str) if clip_path_str else None
+                if (clip_file is None or not clip_file.is_file()) and resolved.clip_gcs_uri:
+                    from app.tools import download_gcs_uri_to_file
+
+                    fallback_name = (
+                        resolved.clip_filename or Path(resolved.clip_gcs_uri).name or "clip.mp4"
+                    )
+                    target_path = settings.evidence_dir / fallback_name
+                    await download_gcs_uri_to_file(resolved.clip_gcs_uri, target_path)
+                    clip_file = target_path
+                    clip_path_str = str(target_path)
+                    resolved = resolved.model_copy(
+                        update={"clip_path": clip_path_str, "clip_filename": fallback_name}
+                    )
+                if clip_file is not None and clip_file.is_file():
+                    mp4_bytes = clip_file.read_bytes()
+
+            task_to_spec: dict[asyncio.Task[DetectorResult], DetectorSpec] = {
+                asyncio.create_task(
+                    self._run_one(spec, mp4_bytes, resolved),
+                    name=f"detector:{spec.key}",
+                ): spec
+                for spec in detectors
+            }
+            pending: set[asyncio.Task[DetectorResult]] = set(task_to_spec.keys())
+
+            all_results: list[DetectorResult] = []
+            matched_detections: list[DetectorResult] = []
+            detector_errors: list[str] = []
+            cancelled_detectors: list[str] = []
+            aborted_early = False
+
+            try:
+                while pending:
+                    done, pending = await asyncio.wait(
+                        pending,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    abort_now = False
+                    for finished_task in done:
+                        spec = task_to_spec[finished_task]
+                        try:
+                            result = finished_task.result()
+                        except asyncio.CancelledError:
+                            cancelled_detectors.append(spec.key)
+                            continue
+                        except Exception as exc:
+                            logger.exception("Detector %s failed: %s", spec.key, exc)
+                            detector_errors.append(f"{spec.key}: {exc}")
+                            result = DetectorResult(
+                                detector_key=spec.key,
+                                detected=False,
+                                confidence=0.0,
+                                summary=f"Detector execution error: {exc}",
+                            )
+
+                        all_results.append(result)
+
+                        if result.detected and result.confidence >= spec.threshold:
+                            matched_detections.append(result)
+                            should_abort = exec_mode == "abort_on_first" or (
+                                exec_mode == "respect_detector" and spec.abort_on_detect
+                            )
+                            if should_abort:
+                                abort_now = True
+                                break
+
+                    if abort_now and pending:
+                        aborted_early = True
+                        for p_task in pending:
+                            cancelled_detectors.append(task_to_spec[p_task].key)
+                            p_task.cancel()
+                        await asyncio.gather(*pending, return_exceptions=True)
+                        pending.clear()
+                        break
+                    if abort_now:
+                        break
+            finally:
+                # Ensure no orphan tasks remain on outer cancellation or exception
+                if pending:
+                    for p_task in pending:
+                        p_task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+            if not matched_detections and len(detector_errors) == len(detectors):
+                raise RuntimeError(f"All detectors failed: {'; '.join(detector_errors)}")
+
+            # Order matched detections by highest confidence (preserving arrival order on ties)
+            ordered_matches = sorted(
+                matched_detections,
+                key=lambda d: d.confidence,
+                reverse=True,
+            )
+            winning_detection = ordered_matches[0] if ordered_matches else None
+
             output = ParallelDetectionOutput(
-                triggered=False,
-                aborted_early=False,
+                triggered=winning_detection is not None,
+                aborted_early=aborted_early,
                 execution_mode=exec_mode,
+                winning_detection=winning_detection,
+                matched_detections=ordered_matches,
+                all_results=all_results,
+                cancelled_detectors=cancelled_detectors,
                 tenant_id=resolved.tenant_id,
                 camera_id=resolved.camera_id,
                 camera_name=resolved.camera_name,
@@ -259,142 +427,23 @@ class ParallelEarlyAbortDetectorNode(Node):
                 appliance_id=resolved.appliance_id,
                 clip_path=resolved.clip_path,
                 clip_filename=resolved.clip_filename,
+                clip_gcs_uri=resolved.clip_gcs_uri,
                 captured_at=resolved.captured_at,
             )
+
+            node_route = "detected" if winning_detection is not None else "clear"
             yield Event(
                 output=output.model_dump(),
-                route="clear",
+                route=node_route,
                 state={"detection_output": output.model_dump()},
             )
-            return
-
-        clip_path_str = resolved.clip_path
-        mp4_bytes = b""
-        settings = get_settings()
-        use_vertex_gcs_uri = (
-            settings.use_vertex_ai
-            and bool(resolved.clip_gcs_uri)
-            and not settings.mock_inference
-            and self.detector_fn is None
-            and _detector_override is None
-        )
-        if not use_vertex_gcs_uri:
-            clip_file = Path(clip_path_str) if clip_path_str else None
-            if (clip_file is None or not clip_file.is_file()) and resolved.clip_gcs_uri:
-                from app.tools import download_gcs_uri_to_file
-
-                fallback_name = resolved.clip_filename or Path(resolved.clip_gcs_uri).name or "clip.mp4"
-                target_path = settings.evidence_dir / fallback_name
-                await download_gcs_uri_to_file(resolved.clip_gcs_uri, target_path)
-                clip_file = target_path
-                clip_path_str = str(target_path)
-                resolved = resolved.model_copy(
-                    update={"clip_path": clip_path_str, "clip_filename": fallback_name}
-                )
-            if clip_file is not None and clip_file.is_file():
-                mp4_bytes = clip_file.read_bytes()
-
-        task_to_spec: dict[asyncio.Task[DetectorResult], DetectorSpec] = {
-            asyncio.create_task(
-                self._run_one(spec, mp4_bytes, resolved),
-                name=f"detector:{spec.key}",
-            ): spec
-            for spec in detectors
-        }
-        pending: set[asyncio.Task[DetectorResult]] = set(task_to_spec.keys())
-
-        all_results: list[DetectorResult] = []
-        matched_detections: list[DetectorResult] = []
-        detector_errors: list[str] = []
-        cancelled_detectors: list[str] = []
-        aborted_early = False
-
-        try:
-            while pending:
-                done, pending = await asyncio.wait(
-                    pending,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                abort_now = False
-                for finished_task in done:
-                    spec = task_to_spec[finished_task]
-                    try:
-                        result = finished_task.result()
-                    except asyncio.CancelledError:
-                        cancelled_detectors.append(spec.key)
-                        continue
-                    except Exception as exc:
-                        logger.exception("Detector %s failed: %s", spec.key, exc)
-                        detector_errors.append(f"{spec.key}: {exc}")
-                        result = DetectorResult(
-                            detector_key=spec.key,
-                            detected=False,
-                            confidence=0.0,
-                            summary=f"Detector execution error: {exc}",
-                        )
-
-                    all_results.append(result)
-
-                    if result.detected and result.confidence >= spec.threshold:
-                        matched_detections.append(result)
-                        should_abort = (
-                            exec_mode == "abort_on_first"
-                            or (exec_mode == "respect_detector" and spec.abort_on_detect)
-                        )
-                        if should_abort:
-                            abort_now = True
-                            break
-
-                if abort_now and pending:
-                    aborted_early = True
-                    for p_task in pending:
-                        cancelled_detectors.append(task_to_spec[p_task].key)
-                        p_task.cancel()
-                    await asyncio.gather(*pending, return_exceptions=True)
-                    pending.clear()
-                    break
-                if abort_now:
-                    break
+        except Exception:
+            node_status = "error"
+            raise
         finally:
-            # Ensure no orphan tasks remain on outer cancellation or exception
-            if pending:
-                for p_task in pending:
-                    p_task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
-
-        if not matched_detections and len(detector_errors) == len(detectors):
-            raise RuntimeError(f"All detectors failed: {'; '.join(detector_errors)}")
-
-        # Order matched detections by highest confidence (preserving arrival order on ties)
-        ordered_matches = sorted(
-            matched_detections,
-            key=lambda d: d.confidence,
-            reverse=True,
-        )
-        winning_detection = ordered_matches[0] if ordered_matches else None
-
-        output = ParallelDetectionOutput(
-            triggered=winning_detection is not None,
-            aborted_early=aborted_early,
-            execution_mode=exec_mode,
-            winning_detection=winning_detection,
-            matched_detections=ordered_matches,
-            all_results=all_results,
-            cancelled_detectors=cancelled_detectors,
-            tenant_id=resolved.tenant_id,
-            camera_id=resolved.camera_id,
-            camera_name=resolved.camera_name,
-            camera_location=resolved.camera_location,
-            appliance_id=resolved.appliance_id,
-            clip_path=resolved.clip_path,
-            clip_filename=resolved.clip_filename,
-            clip_gcs_uri=resolved.clip_gcs_uri,
-            captured_at=resolved.captured_at,
-        )
-
-        route = "detected" if winning_detection is not None else "clear"
-        yield Event(
-            output=output.model_dump(),
-            route=route,
-            state={"detection_output": output.model_dump()},
-        )
+            record_node_duration(
+                self.name or "parallel_detect_node",
+                time.perf_counter() - node_t0,
+                route=node_route,
+                status=node_status,
+            )

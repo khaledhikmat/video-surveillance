@@ -20,6 +20,9 @@ gcloud services enable \
   storage.googleapis.com \
   cloudtasks.googleapis.com \
   aiplatform.googleapis.com \
+  monitoring.googleapis.com \
+  telemetry.googleapis.com \
+  cloudtrace.googleapis.com \
   iam.googleapis.com \
   iamcredentials.googleapis.com \
   sts.googleapis.com \
@@ -151,6 +154,12 @@ gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
 gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
   --member="serviceAccount:${SA_INFERENCE}" \
   --role="roles/cloudtasks.enqueuer" \
+  --condition=None >/dev/null
+
+# Allow vs-inference-sa to export OpenTelemetry custom metrics to Cloud Monitoring
+gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+  --member="serviceAccount:${SA_INFERENCE}" \
+  --role="roles/monitoring.metricWriter" \
   --condition=None >/dev/null
 
 echo ""

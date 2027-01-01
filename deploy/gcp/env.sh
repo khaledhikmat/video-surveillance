@@ -64,3 +64,7 @@ export INFER_QUEUE_MAX_SIZE="${INFER_QUEUE_MAX_SIZE:-128}"
 export GOOGLE_GENAI_USE_VERTEXAI="${GOOGLE_GENAI_USE_VERTEXAI:-false}" # true enables native Vertex AI Part.from_uri("gs://...")
 export GOOGLE_CLOUD_LOCATION="${GOOGLE_CLOUD_LOCATION:-global}"
 export MOCK_INFERENCE="${MOCK_INFERENCE:-false}"
+
+# OpenTelemetry cloud export (traces + custom latency histograms -> Cloud Monitoring)
+export OTEL_TO_CLOUD="${OTEL_TO_CLOUD:-true}"
+export OTEL_METRICS_FLUSH_MIN_INTERVAL_SEC="${OTEL_METRICS_FLUSH_MIN_INTERVAL_SEC:-10.0}"

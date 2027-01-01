@@ -24,6 +24,7 @@ import logging
 import mimetypes
 import os
 import re
+import time
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -40,6 +41,12 @@ from google.genai import types
 from app.app_utils import services
 from app.app_utils.a2a import attach_a2a_routes
 from app.config import get_settings, parse_infer_mode
+from app.metrics import (
+    maybe_flush_metrics,
+    record_appliance_upload_metrics,
+    record_ingest_duration,
+    record_pipeline_e2e_duration,
+)
 from app.queue import InferenceJobQueue, QueueFullError
 from app.schemas import (
     ClearOrSkippedOutput,
@@ -52,6 +59,7 @@ from app.schemas import (
     ReviewDecisionResponse,
     SignedUploadRequest,
     SignedUploadResponse,
+    UploadMetricsReportRequest,
     WebhookDispatchSummary,
 )
 from app.tools import (
@@ -194,6 +202,7 @@ async def health(request: Request) -> dict[str, Any]:
             if (settings.use_vertex_ai and settings.ingest_bucket)
             else "inline_bytes"
         ),
+        "otel_to_cloud": otel_to_cloud,
         "mock_mode": settings.mock_inference,
     }
 
@@ -231,6 +240,9 @@ async def _execute_inference_workflow(
     workflow_input: InferenceInput,
 ) -> InferResponse:
     """Runs the ADK video_detection_workflow synchronously and maps its terminal or paused output."""
+    t0 = time.perf_counter()
+    outcome = "error"
+    settings = get_settings()
     adk_session_id = f"infer-{uuid.uuid4().hex}"
     user_msg = types.Content(
         role="user",
@@ -243,91 +255,104 @@ async def _execute_inference_workflow(
     clear_or_skipped: ClearOrSkippedOutput | None = None
     last_error: str | None = None
 
-    async for event in runner.run_async(
-        user_id=ADK_USER_ID,
-        session_id=adk_session_id,
-        new_message=user_msg,
-    ):
-        if event.error_message:
-            last_error = f"{event.error_code or 'ERROR'}: {event.error_message}"
+    try:
+        async for event in runner.run_async(
+            user_id=ADK_USER_ID,
+            session_id=adk_session_id,
+            new_message=user_msg,
+        ):
+            if event.error_message:
+                last_error = f"{event.error_code or 'ERROR'}: {event.error_message}"
 
-        if event.long_running_tool_ids:
-            paused_invocation_id = event.invocation_id
-            paused_interrupt_id = next(iter(event.long_running_tool_ids))
-            if event.content and event.content.parts:
-                for part in event.content.parts:
-                    if part.function_call and part.function_call.args:
-                        payload = part.function_call.args.get("payload")
-                        if isinstance(payload, dict):
-                            pending_evidence = EvidenceCaptureOutput.model_validate(payload)
+            if event.long_running_tool_ids:
+                paused_invocation_id = event.invocation_id
+                paused_interrupt_id = next(iter(event.long_running_tool_ids))
+                if event.content and event.content.parts:
+                    for part in event.content.parts:
+                        if part.function_call and part.function_call.args:
+                            payload = part.function_call.args.get("payload")
+                            if isinstance(payload, dict):
+                                pending_evidence = EvidenceCaptureOutput.model_validate(payload)
 
-        if isinstance(event.output, dict):
-            if (
-                "detection_id" in event.output
-                and "interrupt_id" in event.output
-                and "frame_url" in event.output
-                and "detection" in event.output
-            ):
-                pending_evidence = EvidenceCaptureOutput.model_validate(event.output)
-            elif event.output.get("status") in {"clear", "skipped"}:
-                clear_or_skipped = ClearOrSkippedOutput.model_validate(event.output)
+            if isinstance(event.output, dict):
+                if (
+                    "detection_id" in event.output
+                    and "interrupt_id" in event.output
+                    and "frame_url" in event.output
+                    and "detection" in event.output
+                ):
+                    pending_evidence = EvidenceCaptureOutput.model_validate(event.output)
+                elif event.output.get("status") in {"clear", "skipped"}:
+                    clear_or_skipped = ClearOrSkippedOutput.model_validate(event.output)
 
-    if paused_interrupt_id and pending_evidence is not None:
-        return InferResponse(
-            status="pending_review",
-            detection_id=pending_evidence.detection_id,
-            detector_key=pending_evidence.detection.detector_key,
-            confidence=pending_evidence.detection.confidence,
-            aborted_early=pending_evidence.aborted_early,
-            execution_mode=pending_evidence.execution_mode,
-            matched_detections=pending_evidence.matched_detections or [pending_evidence.detection],
-            frame_url=pending_evidence.frame_url,
-            clip_url=pending_evidence.clip_url,
-            clip_gcs_uri=workflow_input.clip_gcs_uri,
-            summary=pending_evidence.detection.summary,
-            description=pending_evidence.description or None,
-            description_mode=pending_evidence.description_mode,
-            adk_session_id=adk_session_id,
-            adk_invocation_id=paused_invocation_id or pending_evidence.adk_invocation_id,
-            interrupt_id=paused_interrupt_id,
+        if paused_interrupt_id and pending_evidence is not None:
+            outcome = "pending_review"
+            return InferResponse(
+                status="pending_review",
+                detection_id=pending_evidence.detection_id,
+                detector_key=pending_evidence.detection.detector_key,
+                confidence=pending_evidence.detection.confidence,
+                aborted_early=pending_evidence.aborted_early,
+                execution_mode=pending_evidence.execution_mode,
+                matched_detections=pending_evidence.matched_detections
+                or [pending_evidence.detection],
+                frame_url=pending_evidence.frame_url,
+                clip_url=pending_evidence.clip_url,
+                clip_gcs_uri=workflow_input.clip_gcs_uri,
+                summary=pending_evidence.detection.summary,
+                description=pending_evidence.description or None,
+                description_mode=pending_evidence.description_mode,
+                adk_session_id=adk_session_id,
+                adk_invocation_id=paused_invocation_id or pending_evidence.adk_invocation_id,
+                interrupt_id=paused_interrupt_id,
+            )
+
+        if last_error and clear_or_skipped is None:
+            raise RuntimeError(f"Workflow execution error: {last_error}")
+
+        clip_url = (
+            f"/api/v1/evidence/{workflow_input.clip_filename}"
+            if workflow_input.clip_filename
+            else None
         )
+        if clear_or_skipped is not None:
+            outcome = clear_or_skipped.status
+            clear_summary = " | ".join(
+                f"{r.detector_key} ({r.confidence:.0%}): {r.summary}"
+                for r in clear_or_skipped.all_results
+                if r.summary
+            ) or None
+            return InferResponse(
+                status=clear_or_skipped.status,
+                aborted_early=clear_or_skipped.aborted_early,
+                clip_url=clip_url,
+                clip_gcs_uri=workflow_input.clip_gcs_uri,
+                summary=clear_summary,
+                reason=clear_or_skipped.reason,
+                adk_session_id=adk_session_id,
+            )
 
-    if last_error and clear_or_skipped is None:
-        raise RuntimeError(f"Workflow execution error: {last_error}")
-
-    clip_url = (
-        f"/api/v1/evidence/{workflow_input.clip_filename}"
-        if workflow_input.clip_filename
-        else None
-    )
-    if clear_or_skipped is not None:
-        clear_summary = " | ".join(
-            f"{r.detector_key} ({r.confidence:.0%}): {r.summary}"
-            for r in clear_or_skipped.all_results
-            if r.summary
-        ) or None
+        outcome = "clear"
         return InferResponse(
-            status=clear_or_skipped.status,
-            aborted_early=clear_or_skipped.aborted_early,
+            status="clear",
             clip_url=clip_url,
             clip_gcs_uri=workflow_input.clip_gcs_uri,
-            summary=clear_summary,
-            reason=clear_or_skipped.reason,
             adk_session_id=adk_session_id,
         )
-
-    return InferResponse(
-        status="clear",
-        clip_url=clip_url,
-        clip_gcs_uri=workflow_input.clip_gcs_uri,
-        adk_session_id=adk_session_id,
-    )
+    finally:
+        record_pipeline_e2e_duration(
+            time.perf_counter() - t0,
+            outcome=outcome,
+            execution_mode=settings.detection_execution_mode,
+        )
 
 
 async def _dispatch_inference(
     request: Request,
     workflow_input: InferenceInput,
     requested_mode: str | None,
+    *,
+    endpoint: str = "infer",
 ) -> Response | InferResponse:
     """Runs workflow synchronously (200 OK) or enqueues asynchronously (202 Accepted)."""
     settings = get_settings()
@@ -340,20 +365,32 @@ async def _dispatch_inference(
 
     if effective_mode == "async":
         queue = _get_job_queue(request)
+        enqueue_t0 = time.perf_counter()
+        enqueue_status = "ok"
         try:
             job = await queue.enqueue(
                 workflow_input,
                 lambda inp: _execute_inference_workflow(runner, inp),
             )
         except QueueFullError as exc:
+            enqueue_status = "error"
             raise HTTPException(
                 status_code=429,
                 detail=str(exc),
                 headers={"Retry-After": "5"},
             ) from exc
         except Exception as exc:
+            enqueue_status = "error"
             logger.exception("Failed to enqueue async inference job")
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+        finally:
+            record_ingest_duration(
+                time.perf_counter() - enqueue_t0,
+                endpoint=endpoint,
+                stage="enqueue",
+                infer_mode="async",
+                status=enqueue_status,
+            )
 
         accepted = InferResponse(
             status="accepted",
@@ -361,6 +398,8 @@ async def _dispatch_inference(
             status_url=f"/api/v1/infer/jobs/{job.job_id}",
             clip_gcs_uri=workflow_input.clip_gcs_uri,
         )
+        if otel_to_cloud:
+            await maybe_flush_metrics()
         return JSONResponse(status_code=202, content=accepted.model_dump())
 
     try:
@@ -370,6 +409,9 @@ async def _dispatch_inference(
     except Exception as exc:
         logger.exception("Workflow execution failed for camera=%s", workflow_input.camera_id)
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    finally:
+        if otel_to_cloud:
+            await maybe_flush_metrics()
 
 
 @app.post(
@@ -388,9 +430,17 @@ async def infer_clip(
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
 ) -> Response | InferResponse:
     """Ingests a 5-second MP4 clip over HTTP multipart and runs sync (200) or async (202) inference."""
+    ingest_t0 = time.perf_counter()
     await _authorize_infer_caller(x_api_key, tenant_id)
     settings = get_settings()
     settings.evidence_dir.mkdir(parents=True, exist_ok=True)
+
+    requested_mode = query_mode or form_mode
+    effective_mode = (
+        parse_infer_mode(requested_mode, default=settings.infer_default_mode)
+        if requested_mode
+        else settings.infer_default_mode
+    )
 
     orig_name = Path(file.filename or "clip.mp4").name
     safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(orig_name).stem).strip("_")[:48] or "clip"
@@ -400,16 +450,24 @@ async def infer_clip(
     clip_filename = f"{safe_stem}_{uuid.uuid4().hex[:10]}{suffix}"
     clip_path = settings.evidence_dir / clip_filename
 
+    receive_t0 = time.perf_counter()
     clip_bytes = await file.read()
     if not clip_bytes:
+        record_ingest_duration(
+            time.perf_counter() - receive_t0,
+            endpoint="infer",
+            stage="receive",
+            infer_mode=effective_mode,
+            status="error",
+        )
         raise HTTPException(status_code=400, detail="Uploaded clip file is empty")
     clip_path.write_bytes(clip_bytes)
-
-    requested_mode = query_mode or form_mode
-    effective_mode = (
-        parse_infer_mode(requested_mode, default=settings.infer_default_mode)
-        if requested_mode
-        else settings.infer_default_mode
+    record_ingest_duration(
+        time.perf_counter() - receive_t0,
+        endpoint="infer",
+        stage="receive",
+        infer_mode=effective_mode,
+        status="ok",
     )
 
     clip_gcs_uri: str | None = None
@@ -419,12 +477,34 @@ async def infer_clip(
         (effective_mode == "async" and settings.infer_queue_backend == "cloud_tasks")
         or (settings.use_vertex_ai and not settings.mock_inference)
     ):
-        clip_gcs_uri = await upload_ingest_clip(
-            clip_path,
-            tenant_id=tenant_id,
-            camera_id=camera_id,
-            filename=clip_filename,
-        )
+        stage_t0 = time.perf_counter()
+        stage_status = "ok"
+        try:
+            clip_gcs_uri = await upload_ingest_clip(
+                clip_path,
+                tenant_id=tenant_id,
+                camera_id=camera_id,
+                filename=clip_filename,
+            )
+        except Exception:
+            stage_status = "error"
+            raise
+        finally:
+            record_ingest_duration(
+                time.perf_counter() - stage_t0,
+                endpoint="infer",
+                stage="gcs_stage",
+                infer_mode=effective_mode,
+                status=stage_status,
+            )
+
+    record_ingest_duration(
+        time.perf_counter() - ingest_t0,
+        endpoint="infer",
+        stage="total",
+        infer_mode=effective_mode,
+        status="ok",
+    )
 
     workflow_input = InferenceInput(
         tenant_id=tenant_id,
@@ -435,7 +515,7 @@ async def infer_clip(
         clip_gcs_uri=clip_gcs_uri,
         captured_at=captured_at,
     )
-    return await _dispatch_inference(request, workflow_input, requested_mode)
+    return await _dispatch_inference(request, workflow_input, requested_mode, endpoint="infer")
 
 
 @app.post(
@@ -448,6 +528,8 @@ async def sign_gcs_upload(
 ) -> SignedUploadResponse:
     """Mints a short-lived V4 GCS signed PUT URL so appliances upload MP4 clips directly to GCS."""
     await _authorize_infer_caller(x_api_key, body.tenant_id)
+    t0 = time.perf_counter()
+    status = "ok"
     try:
         return await generate_gcs_signed_upload_url(
             tenant_id=body.tenant_id,
@@ -456,10 +538,20 @@ async def sign_gcs_upload(
             content_type=body.content_type,
         )
     except RuntimeError as exc:
+        status = "error"
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
+        status = "error"
         logger.exception("Failed to generate GCS signed upload URL")
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    finally:
+        record_ingest_duration(
+            time.perf_counter() - t0,
+            endpoint="uploads_sign",
+            stage="total",
+            infer_mode="async",
+            status=status,
+        )
 
 
 @app.post(
@@ -473,11 +565,41 @@ async def infer_clip_by_uri(
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
 ) -> Response | InferResponse:
     """Triggers sync (200) or async (202) inference on a clip already uploaded to GCS (gs://...)."""
+    t0 = time.perf_counter()
     await _authorize_infer_caller(x_api_key, body.tenant_id)
     try:
         _, blob_name = parse_gcs_uri(body.gcs_uri)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    settings = get_settings()
+    requested_mode = query_mode or body.mode
+    effective_mode = (
+        parse_infer_mode(requested_mode, default=settings.infer_default_mode)
+        if requested_mode
+        else settings.infer_default_mode
+    )
+
+    if body.upload_metrics is not None:
+        um = body.upload_metrics
+        record_appliance_upload_metrics(
+            upload_mode=um.upload_mode,
+            infer_mode=um.infer_mode or effective_mode,
+            status=um.status,
+            sign_duration_ms=um.sign_duration_ms,
+            transfer_duration_ms=um.transfer_duration_ms,
+            trigger_duration_ms=um.trigger_duration_ms,
+            total_duration_ms=um.total_duration_ms,
+            clip_bytes=um.clip_bytes,
+        )
+
+    record_ingest_duration(
+        time.perf_counter() - t0,
+        endpoint="infer_uri",
+        stage="total",
+        infer_mode=effective_mode,
+        status="ok",
+    )
 
     clip_filename = Path(blob_name).name or f"clip_{uuid.uuid4().hex[:10]}.mp4"
     workflow_input = InferenceInput(
@@ -489,7 +611,37 @@ async def infer_clip_by_uri(
         clip_gcs_uri=body.gcs_uri,
         captured_at=body.captured_at,
     )
-    return await _dispatch_inference(request, workflow_input, query_mode or body.mode)
+    return await _dispatch_inference(request, workflow_input, requested_mode, endpoint="infer_uri")
+
+
+@app.post(
+    "/api/v1/metrics/upload",
+    status_code=202,
+)
+async def report_appliance_upload_metrics(
+    body: UploadMetricsReportRequest,
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+) -> dict[str, str]:
+    """Ingests client-measured appliance -> inference/GCS upload latency telemetry (Option 1).
+
+    Allows on-prem Go appliances (and CLI test scripts) to report exact monotonic upload
+    durations into GCP Cloud Monitoring via inference-backend using only X-API-Key auth
+    (no GCP credentials needed on the edge).
+    """
+    await _authorize_infer_caller(x_api_key, body.tenant_id)
+    record_appliance_upload_metrics(
+        upload_mode=body.upload_mode,
+        infer_mode=body.infer_mode,
+        status=body.status,
+        sign_duration_ms=body.sign_duration_ms,
+        transfer_duration_ms=body.transfer_duration_ms,
+        trigger_duration_ms=body.trigger_duration_ms,
+        total_duration_ms=body.total_duration_ms,
+        clip_bytes=body.clip_bytes,
+    )
+    if otel_to_cloud:
+        await maybe_flush_metrics()
+    return {"status": "recorded"}
 
 
 @app.post(
@@ -505,6 +657,7 @@ async def infer_from_gcs_event(
 
     Expects object paths structured as: ``{ingest_gcs_prefix}/{tenant_id}/{camera_id}/{filename}``.
     """
+    t0 = time.perf_counter()
     raw_body = await request.json()
     payload = raw_body
     # Unwrap Pub/Sub push envelope if present
@@ -540,7 +693,14 @@ async def infer_from_gcs_event(
         clip_gcs_uri=gcs_uri,
         captured_at=payload.get("timeCreated"),
     )
-    return await _dispatch_inference(request, workflow_input, "async")
+    record_ingest_duration(
+        time.perf_counter() - t0,
+        endpoint="gcs_event",
+        stage="total",
+        infer_mode="async",
+        status="ok",
+    )
+    return await _dispatch_inference(request, workflow_input, "async", endpoint="gcs_event")
 
 
 @app.get(
@@ -586,6 +746,8 @@ async def execute_queued_worker_job(
         wf_input,
         lambda inp: _execute_inference_workflow(runner, inp),
     )
+    if otel_to_cloud:
+        await maybe_flush_metrics()
     if job.status == "failed":
         raise HTTPException(
             status_code=502,
@@ -677,6 +839,9 @@ async def submit_review_decision(
             "dismissed",
         } and "deliveries" in event.output:
             dispatch_summary = WebhookDispatchSummary.model_validate(event.output)
+
+    if otel_to_cloud:
+        await maybe_flush_metrics()
 
     if dispatch_summary is None:
         if last_error:

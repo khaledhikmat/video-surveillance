@@ -83,7 +83,7 @@ async def test_pipeline_node_and_detector_metrics_recorded(
     monkeypatch.setenv("DESCRIPTION_MODE", "frame_only")
 
     def _handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "POST" and request.url.path == "/api/v1/internal/detections":
+        if request.method == "POST" and request.url.path == "/api/v1/detections":
             body = json.loads(request.content.decode())
             return httpx.Response(201, json={"id": body["id"], "status": "pending_review"})
         if request.method == "GET" and "/webhooks" in request.url.path:
@@ -236,7 +236,7 @@ async def test_upload_metrics_endpoint_and_uri_inline_metrics(
                     "detectors": [{"key": "firearm", "threshold": 0.7}],
                 },
             )
-        if request.method == "POST" and request.url.path == "/api/v1/internal/detections":
+        if request.method == "POST" and request.url.path == "/api/v1/detections":
             body = json.loads(request.content.decode())
             return httpx.Response(201, json={"id": body["id"], "status": "pending_review"})
         return httpx.Response(404)

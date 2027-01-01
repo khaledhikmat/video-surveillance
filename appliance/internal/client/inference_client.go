@@ -18,12 +18,13 @@ import (
 // supporting both HTTP multipart (/api/v1/infer) and direct GCS signed URL
 // (/api/v1/uploads/sign -> PUT GCS -> /api/v1/infer/uri) patterns in sync or async (202) mode.
 type InferenceClient struct {
-	baseURL    string
-	apiKey     string
-	httpClient *http.Client
-	maxRetries int
-	uploadMode string
-	inferAsync bool
+	baseURL             string
+	apiKey              string
+	httpClient          *http.Client
+	maxRetries          int
+	uploadMode          string
+	inferAsync          bool
+	reportUploadMetrics bool
 }
 
 // NewInferenceClient constructs an InferenceClient targeting baseURL with X-API-Key auth.
@@ -56,6 +57,67 @@ func (c *InferenceClient) SetInferAsync(enabled bool) {
 	c.inferAsync = enabled
 }
 
+// SetReportUploadMetrics toggles posting client-side upload timing telemetry to
+// POST /api/v1/metrics/upload (zero GCP credentials required on the edge appliance).
+func (c *InferenceClient) SetReportUploadMetrics(enabled bool) {
+	c.reportUploadMetrics = enabled
+}
+
+func (c *InferenceClient) inferModeLabel() string {
+	if c.inferAsync {
+		return "async"
+	}
+	return "sync"
+}
+
+func durationMs(start time.Time) float64 {
+	return float64(time.Since(start)) / float64(time.Millisecond)
+}
+
+func fileSizeBytes(path string) *int64 {
+	if stat, err := os.Stat(path); err == nil {
+		sz := stat.Size()
+		return &sz
+	}
+	return nil
+}
+
+func (c *InferenceClient) reportUploadMetricsBestEffort(
+	ctx context.Context,
+	tenantID string,
+	payload UploadMetricsPayload,
+) {
+	if !c.reportUploadMetrics || c.baseURL == "" {
+		return
+	}
+	reportCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	rawReq, err := json.Marshal(UploadMetricsReportRequest{
+		TenantID:             tenantID,
+		UploadMetricsPayload: payload,
+	})
+	if err != nil {
+		return
+	}
+	endpoint := c.baseURL + "/api/v1/metrics/upload"
+	req, err := http.NewRequestWithContext(reportCtx, http.MethodPost, endpoint, bytes.NewReader(rawReq))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if c.apiKey != "" {
+		req.Header.Set("X-API-Key", c.apiKey)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+}
+
 // UploadClip sends an MP4 clip using the configured upload pattern (http or gcs_signed_url).
 func (c *InferenceClient) UploadClip(
 	ctx context.Context,
@@ -75,6 +137,9 @@ func (c *InferenceClient) uploadViaHTTPMultipart(
 	capturedAt time.Time,
 	mp4Path string,
 ) (*InferResponse, error) {
+	clipBytes := fileSizeBytes(mp4Path)
+	totalStart := time.Now()
+
 	var lastErr error
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
 		if attempt > 0 {
@@ -88,13 +153,40 @@ func (c *InferenceClient) uploadViaHTTPMultipart(
 
 		resp, retryable, err := c.uploadOnceMultipart(ctx, tenantID, cameraID, applianceID, capturedAt, mp4Path)
 		if err == nil {
+			totalMs := durationMs(totalStart)
+			c.reportUploadMetricsBestEffort(ctx, tenantID, UploadMetricsPayload{
+				UploadMode:         "http",
+				InferMode:          c.inferModeLabel(),
+				Status:             "ok",
+				TransferDurationMs: &totalMs,
+				TotalDurationMs:    &totalMs,
+				ClipBytes:          clipBytes,
+			})
 			return resp, nil
 		}
 		lastErr = err
 		if !retryable || ctx.Err() != nil {
+			totalMs := durationMs(totalStart)
+			c.reportUploadMetricsBestEffort(ctx, tenantID, UploadMetricsPayload{
+				UploadMode:         "http",
+				InferMode:          c.inferModeLabel(),
+				Status:             "error",
+				TransferDurationMs: &totalMs,
+				TotalDurationMs:    &totalMs,
+				ClipBytes:          clipBytes,
+			})
 			return nil, lastErr
 		}
 	}
+	totalMs := durationMs(totalStart)
+	c.reportUploadMetricsBestEffort(ctx, tenantID, UploadMetricsPayload{
+		UploadMode:         "http",
+		InferMode:          c.inferModeLabel(),
+		Status:             "error",
+		TransferDurationMs: &totalMs,
+		TotalDurationMs:    &totalMs,
+		ClipBytes:          clipBytes,
+	})
 	return nil, lastErr
 }
 
@@ -219,7 +311,12 @@ func (c *InferenceClient) uploadViaGCSSignedURL(
 	capturedAt time.Time,
 	mp4Path string,
 ) (*InferResponse, error) {
+	mode := c.inferModeLabel()
+	clipBytes := fileSizeBytes(mp4Path)
+	totalStart := time.Now()
+
 	// Step 1: Request a short-lived GCS V4 signed PUT URL
+	signStart := time.Now()
 	signed, err := c.requestSignedURL(ctx, SignedUploadRequest{
 		TenantID:    tenantID,
 		CameraID:    cameraID,
@@ -227,7 +324,17 @@ func (c *InferenceClient) uploadViaGCSSignedURL(
 		Filename:    filepath.Base(mp4Path),
 		ContentType: "video/mp4",
 	})
+	signMs := durationMs(signStart)
 	if err != nil {
+		totalMs := durationMs(totalStart)
+		c.reportUploadMetricsBestEffort(ctx, tenantID, UploadMetricsPayload{
+			UploadMode:      "gcs_signed_url",
+			InferMode:       mode,
+			Status:          "error",
+			SignDurationMs:  &signMs,
+			TotalDurationMs: &totalMs,
+			ClipBytes:       clipBytes,
+		})
 		return nil, err
 	}
 
@@ -236,23 +343,63 @@ func (c *InferenceClient) uploadViaGCSSignedURL(
 	if contentType == "" {
 		contentType = "video/mp4"
 	}
+	transferStart := time.Now()
 	if err := c.putFileToSignedURL(ctx, signed.UploadURL, contentType, mp4Path); err != nil {
+		transferMs := durationMs(transferStart)
+		totalMs := durationMs(totalStart)
+		c.reportUploadMetricsBestEffort(ctx, tenantID, UploadMetricsPayload{
+			UploadMode:         "gcs_signed_url",
+			InferMode:          mode,
+			Status:             "error",
+			SignDurationMs:     &signMs,
+			TransferDurationMs: &transferMs,
+			TotalDurationMs:    &totalMs,
+			ClipBytes:          clipBytes,
+		})
 		return nil, err
 	}
+	transferMs := durationMs(transferStart)
 
 	// Step 3: Notify inference-backend with lightweight JSON pointing at gs:// URI
-	mode := "sync"
-	if c.inferAsync {
-		mode = "async"
-	}
-	return c.triggerInferByURI(ctx, InferUriRequest{
+	// Piggyback sign + GCS transfer durations and clip size inline (zero extra round-trip).
+	triggerStart := time.Now()
+	resp, err := c.triggerInferByURI(ctx, InferUriRequest{
 		TenantID:    tenantID,
 		CameraID:    cameraID,
 		ApplianceID: applianceID,
 		GCSURI:      signed.GCSURI,
 		CapturedAt:  capturedAt.UTC().Format(time.RFC3339),
 		Mode:        mode,
+		UploadMetrics: &UploadMetricsPayload{
+			UploadMode:         "gcs_signed_url",
+			InferMode:          mode,
+			Status:             "ok",
+			SignDurationMs:     &signMs,
+			TransferDurationMs: &transferMs,
+			ClipBytes:          clipBytes,
+		},
 	})
+	triggerMs := durationMs(triggerStart)
+	totalMs := durationMs(totalStart)
+	if err != nil {
+		c.reportUploadMetricsBestEffort(ctx, tenantID, UploadMetricsPayload{
+			UploadMode:        "gcs_signed_url",
+			InferMode:         mode,
+			Status:            "error",
+			TriggerDurationMs: &triggerMs,
+			TotalDurationMs:   &totalMs,
+		})
+		return nil, err
+	}
+	// Report trigger + end-to-end total only (sign, transfer, bytes were already recorded inline).
+	c.reportUploadMetricsBestEffort(ctx, tenantID, UploadMetricsPayload{
+		UploadMode:        "gcs_signed_url",
+		InferMode:         mode,
+		Status:            "ok",
+		TriggerDurationMs: &triggerMs,
+		TotalDurationMs:   &totalMs,
+	})
+	return resp, nil
 }
 
 func (c *InferenceClient) requestSignedURL(

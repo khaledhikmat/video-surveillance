@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.config import get_settings
+from app.metrics import record_queue_wait_duration
 from app.schemas import InferJobStatusResponse, InferenceInput, InferResponse
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,18 @@ def reset_cloud_tasks_dispatcher() -> None:
 
 def _utc_now_iso() -> str:
     return datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z")
+
+
+def _parse_iso_utc(raw: str | None) -> datetime.datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=datetime.UTC)
+        return dt.astimezone(datetime.UTC)
+    except ValueError:
+        return None
 
 
 class QueueFullError(Exception):
@@ -156,26 +169,28 @@ class InferenceJobQueue:
         """Accepts a clip for async inference via in-memory pool or Google Cloud Tasks."""
         settings = get_settings()
         job_id = f"job-{uuid.uuid4().hex[:14]}"
+        queued_at = workflow_input.enqueued_at or _utc_now_iso()
+        stamped_input = workflow_input.model_copy(update={"enqueued_at": queued_at})
         job = InferJobStatusResponse(
             job_id=job_id,
             status="queued",
-            tenant_id=workflow_input.tenant_id,
-            camera_id=workflow_input.camera_id,
-            appliance_id=workflow_input.appliance_id,
-            clip_gcs_uri=workflow_input.clip_gcs_uri,
-            queued_at=_utc_now_iso(),
+            tenant_id=stamped_input.tenant_id,
+            camera_id=stamped_input.camera_id,
+            appliance_id=stamped_input.appliance_id,
+            clip_gcs_uri=stamped_input.clip_gcs_uri,
+            queued_at=queued_at,
         )
         self._record_job(job)
 
         if settings.infer_queue_backend == "cloud_tasks":
-            await _dispatch_to_cloud_tasks(job_id, workflow_input)
+            await _dispatch_to_cloud_tasks(job_id, stamped_input)
             return job
 
         if not self._started or self._queue is None:
             await self.start()
         assert self._queue is not None
 
-        item = _QueuedItem(job_id=job_id, workflow_input=workflow_input, executor=executor)
+        item = _QueuedItem(job_id=job_id, workflow_input=stamped_input, executor=executor)
         try:
             self._queue.put_nowait(item)
         except asyncio.QueueFull as exc:
@@ -194,7 +209,16 @@ class InferenceJobQueue:
     ) -> InferJobStatusResponse:
         """Executes a queued job (used by both in-memory workers and /api/v1/infer/worker)."""
         existing = self._jobs.get(job_id)
-        queued_at = existing.queued_at if existing else _utc_now_iso()
+        started_dt = datetime.datetime.now(datetime.UTC)
+        queued_at = workflow_input.enqueued_at or (existing.queued_at if existing else None)
+        queued_dt = _parse_iso_utc(queued_at)
+        if queued_dt is not None:
+            wait_sec = max(0.0, (started_dt - queued_dt).total_seconds())
+            record_queue_wait_duration(
+                wait_sec,
+                queue_backend=get_settings().infer_queue_backend,
+            )
+        queued_at_str = queued_at or started_dt.isoformat().replace("+00:00", "Z")
         running = InferJobStatusResponse(
             job_id=job_id,
             status="processing",
@@ -202,8 +226,8 @@ class InferenceJobQueue:
             camera_id=workflow_input.camera_id,
             appliance_id=workflow_input.appliance_id,
             clip_gcs_uri=workflow_input.clip_gcs_uri,
-            queued_at=queued_at,
-            started_at=_utc_now_iso(),
+            queued_at=queued_at_str,
+            started_at=started_dt.isoformat().replace("+00:00", "Z"),
         )
         self._record_job(running)
 

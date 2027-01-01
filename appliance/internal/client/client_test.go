@@ -395,7 +395,136 @@ func TestInferenceClientGCSSignedURLFlow(t *testing.T) {
 	if inferReq.GCSURI != "gs://test-bucket/ingest/tenant-acme/cam-1/seg_gcs.mp4" || inferReq.Mode != "async" {
 		t.Fatalf("unexpected InferUriRequest: %+v", inferReq)
 	}
+	if inferReq.UploadMetrics == nil ||
+		inferReq.UploadMetrics.UploadMode != "gcs_signed_url" ||
+		inferReq.UploadMetrics.SignDurationMs == nil ||
+		inferReq.UploadMetrics.TransferDurationMs == nil ||
+		inferReq.UploadMetrics.ClipBytes == nil ||
+		*inferReq.UploadMetrics.ClipBytes != int64(len(payloadBytes)) {
+		t.Fatalf("expected inline sign+transfer+bytes UploadMetrics on InferUriRequest, got %+v", inferReq.UploadMetrics)
+	}
 	if res.Status != "accepted" || res.JobID != "job-gcs-77" {
 		t.Fatalf("unexpected InferResponse: %+v", res)
+	}
+}
+
+func TestInferenceClientUploadMetricsReportingHTTP(t *testing.T) {
+	const apiKey = "tenant-key"
+	tmpDir := t.TempDir()
+	mp4Path := filepath.Join(tmpDir, "seg_http_metrics.mp4")
+	payloadBytes := []byte("http-upload-metrics-bytes")
+	if err := os.WriteFile(mp4Path, payloadBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var reported UploadMetricsReportRequest
+	var reportCount atomic.Int32
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/infer", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(InferResponse{Status: "accepted", JobID: "job-http-1"})
+	})
+	mux.HandleFunc("/api/v1/metrics/upload", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-API-Key") != apiKey {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if err := json.NewDecoder(r.Body).Decode(&reported); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		reportCount.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"status":"recorded"}`))
+	})
+
+	ic := NewInferenceClient("http://inference-backend.local", apiKey, newTestHTTPClient(mux))
+	ic.SetInferAsync(true)
+	ic.SetReportUploadMetrics(true)
+
+	res, err := ic.UploadClip(context.Background(), "tenant-acme", "cam-1", "app-1", time.Now().UTC(), mp4Path)
+	if err != nil {
+		t.Fatalf("UploadClip failed: %v", err)
+	}
+	if res.JobID != "job-http-1" {
+		t.Fatalf("unexpected InferResponse: %+v", res)
+	}
+	if reportCount.Load() != 1 {
+		t.Fatalf("expected 1 upload metrics report, got %d", reportCount.Load())
+	}
+	if reported.TenantID != "tenant-acme" ||
+		reported.UploadMode != "http" ||
+		reported.InferMode != "async" ||
+		reported.Status != "ok" ||
+		reported.TotalDurationMs == nil ||
+		reported.TransferDurationMs == nil ||
+		reported.ClipBytes == nil ||
+		*reported.ClipBytes != int64(len(payloadBytes)) {
+		t.Fatalf("unexpected reported upload metrics: %+v", reported)
+	}
+}
+
+func TestInferenceClientGCSSignedURLReportsTriggerAndTotalOnly(t *testing.T) {
+	const apiKey = "tenant-key"
+	tmpDir := t.TempDir()
+	mp4Path := filepath.Join(tmpDir, "seg_gcs_metrics.mp4")
+	payloadBytes := []byte("gcs-upload-metrics-bytes")
+	if err := os.WriteFile(mp4Path, payloadBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var inferReq InferUriRequest
+	var reported UploadMetricsReportRequest
+	var reportCount atomic.Int32
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/uploads/sign", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(SignedUploadResponse{
+			UploadURL:    "http://gcs-signed.local/upload/ingest/tenant-acme/cam-1/seg_gcs_metrics.mp4",
+			GCSURI:       "gs://test-bucket/ingest/tenant-acme/cam-1/seg_gcs_metrics.mp4",
+			Bucket:       "test-bucket",
+			BlobName:     "ingest/tenant-acme/cam-1/seg_gcs_metrics.mp4",
+			Method:       "PUT",
+			ContentType:  "video/mp4",
+			ExpiresInSec: 300,
+		})
+	})
+	mux.HandleFunc("/upload/ingest/tenant-acme/cam-1/seg_gcs_metrics.mp4", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/api/v1/infer/uri", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&inferReq)
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(InferResponse{Status: "accepted", JobID: "job-gcs-88"})
+	})
+	mux.HandleFunc("/api/v1/metrics/upload", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&reported)
+		reportCount.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"status":"recorded"}`))
+	})
+
+	ic := NewInferenceClient("http://inference-backend.local", apiKey, newTestHTTPClient(mux))
+	ic.SetUploadMode("gcs_signed_url")
+	ic.SetInferAsync(true)
+	ic.SetReportUploadMetrics(true)
+
+	if _, err := ic.UploadClip(context.Background(), "tenant-acme", "cam-1", "app-1", time.Now().UTC(), mp4Path); err != nil {
+		t.Fatalf("UploadClip gcs_signed_url failed: %v", err)
+	}
+	if reportCount.Load() != 1 {
+		t.Fatalf("expected 1 trigger+total metrics report, got %d", reportCount.Load())
+	}
+	if inferReq.UploadMetrics == nil || inferReq.UploadMetrics.SignDurationMs == nil || inferReq.UploadMetrics.TransferDurationMs == nil {
+		t.Fatalf("expected inline sign+transfer metrics in /infer/uri, got %+v", inferReq.UploadMetrics)
+	}
+	if reported.SignDurationMs != nil || reported.TransferDurationMs != nil || reported.ClipBytes != nil {
+		t.Fatalf("must not double-report sign/transfer/bytes in /metrics/upload, got %+v", reported)
+	}
+	if reported.TriggerDurationMs == nil || reported.TotalDurationMs == nil || reported.UploadMode != "gcs_signed_url" {
+		t.Fatalf("expected trigger+total durations in /metrics/upload, got %+v", reported)
 	}
 }

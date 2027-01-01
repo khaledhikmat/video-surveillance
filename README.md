@@ -148,7 +148,8 @@ Not wired by default in GCP (appliances currently call `/api/v1/infer/uri` expli
 | `EVIDENCE_DIR` | `./data/evidence` | Local disk directory for uploaded clips and extracted JPEG frames |
 | `SESSION_SERVICE_URI` | `sqlite+aiosqlite:///./data/adk_sessions.db` | ADK session store locally; overridden automatically by `CLOUDSQL_INSTANCE_CONNECTION_NAME` on Cloud Run |
 | `WEBHOOK_MAX_RETRIES` | `3` | Retry attempts (exponential backoff) for confirmed webhook deliveries |
-| `OTEL_TO_CLOUD` | `false` | `true` exports ADK workflow & Gemini OpenTelemetry spans to Google Cloud Trace |
+| `OTEL_TO_CLOUD` | `false` locally / `true` on GCP | `true` exports ADK traces + custom latency histograms via OTLP to Google Cloud Monitoring & Cloud Trace |
+| `OTEL_METRICS_FLUSH_MIN_INTERVAL_SEC` | `10.0` | Minimum cooldown (seconds) between request-end `force_flush()` calls so Cloud Run `--cpu-throttling` doesn't drop sparse clip metrics |
 
 ### 5. Common Inference Recipes
 
@@ -199,6 +200,7 @@ The Go edge binary ([appliance/cmd/appliance](appliance/cmd/appliance/main.go)) 
 | `API_KEY` | `-api-key` | `acme-dev-api-key` | Tenant-scoped (or internal) key sent in `X-API-Key` header |
 | `UPLOAD_MODE` | `-upload-mode` | `http` (`gcs_signed_url` in `docker-compose.onprem.yml`) | `http` (multipart to `/api/v1/infer`) \| `gcs_signed_url` (signed PUT to GCS → `/api/v1/infer/uri`) |
 | `INFER_ASYNC` | `-infer-async` | `true` | `true` requests fire-and-forget `202 Accepted` (with `429`/`5xx` retry); `false` waits synchronously (`200 OK`) |
+| `REPORT_UPLOAD_METRICS` | `-report-upload-metrics` | `true` | Reports monotonic client-side upload durations to `inference-backend` (`/api/v1/metrics/upload` + inline on `/api/v1/infer/uri`) using `X-API-Key` — no GCP credentials needed on the edge |
 | `POLL_INTERVAL` | `-poll-interval` | `5s` | How often workers poll `/config` (uses `ETag` / `304 Not Modified`) |
 | `HEARTBEAT_INTERVAL` | `-heartbeat-interval` | `10s` | Periodic appliance + camera health heartbeat interval |
 | `RECONCILE_INTERVAL` | `-reconcile-interval` | `10s` | Manager interval for failover detection, orphan pairing, and discovery scans |
@@ -466,7 +468,72 @@ The cloud control plane (`configuration-backend`, `inference-backend`, `frontend
   ```bash
   gcloud beta run services logs tail video-surveillance-inference --region=us-central1 --project=adk-agents-518720
   ```
-- **Cloud Trace (ADK & Gemini OpenTelemetry Spans)**: [Trace Explorer](https://console.cloud.google.com/traces/explorer?project=adk-agents-518720). *(Currently `OTEL_TO_CLOUD=false` in [deploy/gcp/03-deploy-services.sh](deploy/gcp/03-deploy-services.sh); set it to `true` to stream full ADK workflow & Gemini spans to Cloud Trace.)*
+- **Cloud Trace (ADK & Gemini OpenTelemetry Spans)**: [Trace Explorer](https://console.cloud.google.com/traces/explorer?project=adk-agents-518720). Enabled by default on GCP (`OTEL_TO_CLOUD=true` in [deploy/gcp/env.sh](deploy/gcp/env.sh)).
+- **Cloud Monitoring (Custom OTEL Latency Histograms)**: [Metrics Explorer](https://console.cloud.google.com/monitoring/metrics-explorer?project=adk-agents-518720) & [Dashboards](https://console.cloud.google.com/monitoring/dashboards?project=adk-agents-518720).
+
+#### OpenTelemetry Custom Latency Metrics & Dashboard
+
+`inference-backend` emits low-cardinality OpenTelemetry histograms (`unit="s"` / `unit="By"`, **no `tenant_id` / `camera_id` / `job_id` labels**) over OTLP to `telemetry.googleapis.com/v1/metrics`. On-prem Go appliances (and `scripts/test_gcp_infer.sh`) measure upload durations with monotonic clocks and report them via `X-API-Key` (`upload_metrics` inline on `/api/v1/infer/uri` plus `POST /api/v1/metrics/upload`) — **zero GCP credentials on the edge**.
+
+| OTel Instrument | Cloud Monitoring Metric (`Prometheus Target`) | Labels | What it measures |
+|---|---|---|---|
+| `video_surveillance.appliance.upload.duration` | `prometheus.googleapis.com/video_surveillance.appliance.upload.duration/histogram` | `upload_mode`, `phase` (`sign`/`transfer`/`trigger`/`total`), `infer_mode`, `status` | Client-measured edge appliance → inference / GCS upload latency |
+| `video_surveillance.appliance.upload.bytes` | `prometheus.googleapis.com/video_surveillance.appliance.upload.bytes/histogram` | `upload_mode` | Uploaded 5s MP4 clip size in bytes |
+| `video_surveillance.ingest.duration` | `prometheus.googleapis.com/video_surveillance.ingest.duration/histogram` | `endpoint`, `stage` (`receive`/`gcs_stage`/`enqueue`/`total`), `infer_mode`, `status` | Server-side clip ingest, GCS staging & queue enqueue latency |
+| `video_surveillance.queue.wait.duration` | `prometheus.googleapis.com/video_surveillance.queue.wait.duration/histogram` | `queue_backend` (`cloud_tasks`/`memory`) | Async queue delay (`worker_started_at - enqueued_at`) |
+| `video_surveillance.pipeline.node.duration` | `prometheus.googleapis.com/video_surveillance.pipeline.node.duration/histogram` | `node`, `route`, `status` | Latency of every ADK workflow node (`load_config_node`, `parallel_detect_node`, `extract_frame_node`, `describe_detection_node`, `register_review_node`, `human_review_node`, `dispatch_webhooks_node`, `record_dismissal_node`, `finish_clear_node`) |
+| `video_surveillance.detector.duration` | `prometheus.googleapis.com/video_surveillance.detector.duration/histogram` | `detector_key`, `model`, `input_mode` (`inline`/`gcs_uri`/`mock`), `outcome` | Individual Gemini detector latency inside `parallel_detect_node` |
+| `video_surveillance.pipeline.e2e.duration` | `prometheus.googleapis.com/video_surveillance.pipeline.e2e.duration/histogram` | `outcome`, `execution_mode` | Full end-to-end ADK workflow execution latency |
+
+**One-time GCP setup & pre-built dashboard:**
+```bash
+# 1. Enable monitoring/telemetry/cloudtrace APIs and grant roles/monitoring.metricWriter to vs-inference-sa
+bash deploy/gcp/01-bootstrap-gcp.sh
+
+# 2. Create/update the 6-chart Cloud Monitoring latency dashboard
+bash deploy/gcp/07-create-dashboard.sh
+```
+
+### Microservice URLs
+
+```bash
+gcloud run services list --region=us-central1 --project=adk-agents-518720
+```
+
+To determine the service URLs and other info about each service:
+
+```bash
+gcloud run services describe video-surveillance-ui --region=us-central1 --project=adk-agents-518720 --format='value(metadata.annotations."run.googleapis.com/urls")'
+gcloud run services describe video-surveillance-config --region=us-central1 --project=adk-agents-518720 --format='value(metadata.annotations."run.googleapis.com/urls")'
+gcloud run services describe video-surveillance-inference --region=us-central1 --project=adk-agents-518720 --format='value(metadata.annotations."run.googleapis.com/urls")'
+gcloud run services describe video-surveillance-mock-webhook --region=us-central1 --project=adk-agents-518720 --format='value(metadata.annotations."run.googleapis.com/urls")'
+```
+
+The `describe` returns two URLs: one for the older format and one for the newer format. Cloud Run's newer deterministic URL (<service>-<project-number>.<region>.run.app), which Google introduced later so you can predict a service's URL before deploying it.
+
+### Cloud Databases Access
+
+You have two PostgreSQL databases on your Cloud SQL instance video-surveillance-pg (adk-agents-518720:us-central1:video-surveillance-pg):
+
+video_config — tenants, cameras, appliances, detectors, detection_events, webhooks, and notifications
+adk_sessions — ADK workflow session state & HITL review interrupts
+
+First, grab the video_app password from Secret Manager (needed by all 3 options below):
+
+```bash
+gcloud secrets versions access latest \
+  --secret=vs-db-password \
+  --project=adk-agents-518720
+```
+
+
+Go to GCP Cloud Console => Cloud SQL => Instances => Cloud SQL Studio and sign in: 
+
+Database: video_config (or adk_sessions)
+User: video_app
+Password: (from the command above)
+
+You get a built-in SQL editor, table browser, and JSON viewer right in the GCP Console.
 
 ### Connecting On-Premises Appliances to GCP
 

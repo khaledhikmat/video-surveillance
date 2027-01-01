@@ -152,26 +152,42 @@ if isinstance(data, list) and data:
 fi
 
 CLIP_NAME="$(basename "${CLIP_PATH}")"
-echo "==> Target: tenant=${TENANT_ID} camera=${CAMERA_ID} clip=${CLIP_NAME} upload=${UPLOAD_PATTERN} mode=${INFER_MODE}"
+CLIP_BYTES="$(wc -c < "${CLIP_PATH}" | tr -d '[:space:]')"
+echo "==> Target: tenant=${TENANT_ID} camera=${CAMERA_ID} clip=${CLIP_NAME} (${CLIP_BYTES} bytes) upload=${UPLOAD_PATTERN} mode=${INFER_MODE}"
 echo ""
 
 if [ "${UPLOAD_PATTERN}" = "http" ]; then
   echo "==> POST ${INF_URL}/api/v1/infer?mode=${INFER_MODE} (multipart/form-data)"
-  RESP_WITH_CODE="$(curl -sS -w '\n%{http_code}' -X POST "${INF_URL}/api/v1/infer?mode=${INFER_MODE}" \
+  RESP_WITH_META="$(curl -sS -w '\n%{http_code}\n%{time_total}' -X POST "${INF_URL}/api/v1/infer?mode=${INFER_MODE}" \
     -H "X-API-Key: ${API_KEY}" \
     -F "tenant_id=${TENANT_ID}" \
     -F "camera_id=${CAMERA_ID}" \
     -F "appliance_id=manual-upload" \
     -F "file=@${CLIP_PATH};type=video/mp4")"
+  TIME_SEC="$(printf '%s' "${RESP_WITH_META}" | tail -n1)"
+  HTTP_CODE="$(printf '%s' "${RESP_WITH_META}" | tail -n2 | head -n1)"
+  RESP_BODY="$(printf '%s' "${RESP_WITH_META}" | sed '$d' | sed '$d')"
+  TOTAL_MS="$(python3 -c 'import sys; print(round(float(sys.argv[1]) * 1000.0, 2))' "${TIME_SEC}")"
+  STATUS_LABEL="ok"
+  if [ "${HTTP_CODE}" -lt 200 ] || [ "${HTTP_CODE}" -ge 300 ]; then
+    STATUS_LABEL="error"
+  fi
+  echo "==> Reporting HTTP upload latency (${TOTAL_MS} ms) to /api/v1/metrics/upload..."
+  curl -sS -o /dev/null -X POST "${INF_URL}/api/v1/metrics/upload" \
+    -H "X-API-Key: ${API_KEY}" \
+    -H "Content-Type: application/json" \
+    -d "{\"tenant_id\":\"${TENANT_ID}\",\"upload_mode\":\"http\",\"infer_mode\":\"${INFER_MODE}\",\"status\":\"${STATUS_LABEL}\",\"transfer_duration_ms\":${TOTAL_MS},\"total_duration_ms\":${TOTAL_MS},\"clip_bytes\":${CLIP_BYTES}}" || true
 else
   echo "==> Step 1/3: POST ${INF_URL}/api/v1/uploads/sign"
-  SIGN_RESP="$(curl -sS -w '\n%{http_code}' -X POST "${INF_URL}/api/v1/uploads/sign" \
+  SIGN_RESP="$(curl -sS -w '\n%{http_code}\n%{time_total}' -X POST "${INF_URL}/api/v1/uploads/sign" \
     -H "X-API-Key: ${API_KEY}" \
     -H "Content-Type: application/json" \
     -d "{\"tenant_id\":\"${TENANT_ID}\",\"camera_id\":\"${CAMERA_ID}\",\"appliance_id\":\"manual-upload\",\"filename\":\"${CLIP_NAME}\",\"content_type\":\"video/mp4\"}")"
-  SIGN_CODE="$(printf '%s' "${SIGN_RESP}" | tail -n1)"
-  SIGN_BODY="$(printf '%s' "${SIGN_RESP}" | sed '$d')"
-  echo "HTTP ${SIGN_CODE}"
+  SIGN_TIME_SEC="$(printf '%s' "${SIGN_RESP}" | tail -n1)"
+  SIGN_CODE="$(printf '%s' "${SIGN_RESP}" | tail -n2 | head -n1)"
+  SIGN_BODY="$(printf '%s' "${SIGN_RESP}" | sed '$d' | sed '$d')"
+  SIGN_MS="$(python3 -c 'import sys; print(round(float(sys.argv[1]) * 1000.0, 2))' "${SIGN_TIME_SEC}")"
+  echo "HTTP ${SIGN_CODE} (${SIGN_MS} ms)"
   printf '%s\n' "${SIGN_BODY}" | pretty_json
   if [ "${SIGN_CODE}" -lt 200 ] || [ "${SIGN_CODE}" -ge 300 ]; then
     exit 1
@@ -182,25 +198,39 @@ else
 
   echo ""
   echo "==> Step 2/3: PUT ${GCS_URI} (direct to GCS signed URL)"
-  PUT_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X PUT "${UPLOAD_URL}" \
+  PUT_META="$(curl -sS -o /dev/null -w '%{http_code}\n%{time_total}' -X PUT "${UPLOAD_URL}" \
     -H "Content-Type: video/mp4" \
     --data-binary "@${CLIP_PATH}")"
-  echo "GCS PUT HTTP ${PUT_CODE}"
+  PUT_TIME_SEC="$(printf '%s' "${PUT_META}" | tail -n1)"
+  PUT_CODE="$(printf '%s' "${PUT_META}" | head -n1)"
+  TRANSFER_MS="$(python3 -c 'import sys; print(round(float(sys.argv[1]) * 1000.0, 2))' "${PUT_TIME_SEC}")"
+  echo "GCS PUT HTTP ${PUT_CODE} (${TRANSFER_MS} ms)"
   if [ "${PUT_CODE}" -lt 200 ] || [ "${PUT_CODE}" -ge 300 ]; then
     echo "ERROR: Direct GCS PUT failed with HTTP ${PUT_CODE}" >&2
     exit 1
   fi
 
   echo ""
-  echo "==> Step 3/3: POST ${INF_URL}/api/v1/infer/uri (mode=${INFER_MODE})"
-  RESP_WITH_CODE="$(curl -sS -w '\n%{http_code}' -X POST "${INF_URL}/api/v1/infer/uri" \
+  echo "==> Step 3/3: POST ${INF_URL}/api/v1/infer/uri (mode=${INFER_MODE}, reporting inline sign+transfer metrics)"
+  RESP_WITH_META="$(curl -sS -w '\n%{http_code}\n%{time_total}' -X POST "${INF_URL}/api/v1/infer/uri" \
     -H "X-API-Key: ${API_KEY}" \
     -H "Content-Type: application/json" \
-    -d "{\"tenant_id\":\"${TENANT_ID}\",\"camera_id\":\"${CAMERA_ID}\",\"appliance_id\":\"manual-upload\",\"gcs_uri\":\"${GCS_URI}\",\"mode\":\"${INFER_MODE}\"}")"
+    -d "{\"tenant_id\":\"${TENANT_ID}\",\"camera_id\":\"${CAMERA_ID}\",\"appliance_id\":\"manual-upload\",\"gcs_uri\":\"${GCS_URI}\",\"mode\":\"${INFER_MODE}\",\"upload_metrics\":{\"upload_mode\":\"gcs_signed_url\",\"infer_mode\":\"${INFER_MODE}\",\"status\":\"ok\",\"sign_duration_ms\":${SIGN_MS},\"transfer_duration_ms\":${TRANSFER_MS},\"clip_bytes\":${CLIP_BYTES}}}")"
+  TRIGGER_TIME_SEC="$(printf '%s' "${RESP_WITH_META}" | tail -n1)"
+  HTTP_CODE="$(printf '%s' "${RESP_WITH_META}" | tail -n2 | head -n1)"
+  RESP_BODY="$(printf '%s' "${RESP_WITH_META}" | sed '$d' | sed '$d')"
+  TRIGGER_MS="$(python3 -c 'import sys; print(round(float(sys.argv[1]) * 1000.0, 2))' "${TRIGGER_TIME_SEC}")"
+  TOTAL_MS="$(python3 -c 'import sys; print(round(float(sys.argv[1]) + float(sys.argv[2]) + float(sys.argv[3]), 2))' "${SIGN_MS}" "${TRANSFER_MS}" "${TRIGGER_MS}")"
+  STATUS_LABEL="ok"
+  if [ "${HTTP_CODE}" -lt 200 ] || [ "${HTTP_CODE}" -ge 300 ]; then
+    STATUS_LABEL="error"
+  fi
+  curl -sS -o /dev/null -X POST "${INF_URL}/api/v1/metrics/upload" \
+    -H "X-API-Key: ${API_KEY}" \
+    -H "Content-Type: application/json" \
+    -d "{\"tenant_id\":\"${TENANT_ID}\",\"upload_mode\":\"gcs_signed_url\",\"infer_mode\":\"${INFER_MODE}\",\"status\":\"${STATUS_LABEL}\",\"trigger_duration_ms\":${TRIGGER_MS},\"total_duration_ms\":${TOTAL_MS}}" || true
 fi
 
-HTTP_CODE="$(printf '%s' "${RESP_WITH_CODE}" | tail -n1)"
-RESP_BODY="$(printf '%s' "${RESP_WITH_CODE}" | sed '$d')"
 echo "HTTP ${HTTP_CODE}"
 printf '%s\n' "${RESP_BODY}" | pretty_json
 
